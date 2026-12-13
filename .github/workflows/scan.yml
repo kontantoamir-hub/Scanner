@@ -24,11 +24,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Test regime (manual runs only)
-        if: github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        run: python test_regime.py
-
+      
       - name: Run scanner
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
