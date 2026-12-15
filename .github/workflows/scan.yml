@@ -94,3 +94,34 @@ jobs:
           APP_SIM_SINCE: ${{ vars.APP_SIM_SINCE }}
           SCAN_INTERVAL: '1h'
         run: python export_app_data.py
+
+      # GitHub لا يرسل إشعارًا عند فشل تشغيل مجدول، فالمسح الفاشل يبقى أحمر
+      # في تبويب Actions ولا يصل أحدًا. هذه الخطوة ترسل رسالة تلغرام مرة واحدة
+      # عند فشل أي خطوة قبلها، بالرابط الكامل للتشغيل. تستعمل الأسرار الموجودة
+      # أصلًا، وتتخطى بهدوء لو غابت (وجودها مفحوص في الخطوة الأولى أصلًا).
+      - name: تنبيه تلغرام عند الفشل
+        if: failure()
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "أسرار تلغرام غير موجودة — تخطّي التنبيه"
+            exit 0
+          fi
+          run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          # النص بـprintf لا بنص متعدد الأسطر: المسافات البادئة في ملف YAML
+          # كانت ستُدرج في الرسالة نفسها
+          text=$(printf 'فشل مسح البوت\nالمستودع: %s\nالفرع: %s\nالتشغيل: %s' \
+            "${GITHUB_REPOSITORY}" "${GITHUB_REF_NAME}" "${run_url}")
+          code=$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' \
+            -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${text}" \
+            --data-urlencode "disable_web_page_preview=true") || true
+          if [ -z "$code" ]; then code="000"; fi
+          if [ "$code" = "200" ]; then
+            echo "أُرسل التنبيه إلى تلغرام"
+          else
+            echo "تعذّر إرسال التنبيه (رمز $code) — التشغيل نفسه فاشل أصلًا"
+          fi
