@@ -1,0 +1,67 @@
+name: Flag Analysis
+
+# تحليل أعلام المرشحين المرفوضين وحفظ نسخة تراكمية منها.
+# مجدول يوميًا لأن سجل الأعلام في المخزن قصير العمر ويُقصّ الأقدم،
+# ويدوي أيضًا عند الحاجة. قراءة فقط من المخزن، ولا يمس حالة البوت.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: flag-analysis
+  cancel-in-progress: false
+
+# الكتابة في المستودع لحفظ الأرشيف التراكمي والتقرير فقط.
+permissions:
+  contents: write
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: فحص الأسرار المطلوبة
+        env:
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: |
+          missing=""
+          [ -z "$GIST_ID" ] && missing="$missing GIST_ID"
+          [ -z "$GIST_TOKEN" ] && missing="$missing GIST_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "أسرار ناقصة:$missing"
+            exit 1
+          fi
+
+      - name: تثبيت المتطلبات
+        run: pip install -r requirements.txt
+
+      - name: تحليل الأعلام وحفظ الأرشيف التراكمي
+        env:
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: |
+          mkdir -p flag_reports
+          python analyze_flags.py --archive flag_reports/flags_archive.jsonl \
+            --csv flag_reports/flag_reasons.csv | tee flag_reports/flag_report.txt
+
+      - name: حفظ الأرشيف والتقرير في المستودع
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add flag_reports/
+          if git diff --cached --quiet; then
+            echo "لا جديد لحفظه"
+          else
+            git commit -m "أرشيف أعلام المرشحين وتقريرها"
+            git push
+          fi
