@@ -93,6 +93,14 @@ except Exception as _paper_import_err:
     _PAPER_TRADING_AVAILABLE = False
     print(f"⚠️ لم يتم تحميل وحدة المحفظة الوهمية (paper_trading.py) — ستُعطَّل هذه التشغيلة: {_safe_error(_paper_import_err)}")
 
+# استيراد محمي مماثل لتسجيل الأعلام (قياس فقط): غيابه أو عطله لا يوقف البوت أبدًا
+try:
+    import flag_log
+    _FLAG_LOG_AVAILABLE = True
+except Exception as _flag_import_err:
+    _FLAG_LOG_AVAILABLE = False
+    print(f"⚠️ لم يتم تحميل وحدة تسجيل الأعلام (flag_log.py) — يُتخطى التسجيل هذه التشغيلة: {_safe_error(_flag_import_err)}")
+
 # ---------- محلل إعدادات البيئة المركزي ----------
 # سلوك واحد متسق لكل الإعدادات: قيمة سليمة داخل المجال تُستخدم كما هي تمامًا،
 # وقيمة فاسدة أو غير منتهية أو خارج المجال أو غامضة تعود إلى الافتراضي الآمن
@@ -5217,6 +5225,28 @@ def main():
          (fresh_breakout, "breakout_entry", "breakout_sl", "breakout_tps"),
          (fresh_experimental, "experimental_entry", "experimental_sl", "experimental_tps")],
         price_map)
+
+    # تسجيل الأعلام (قياس فقط، بعد حسم الأهلية والجديد وفلتر السعر الطازج وقبل
+    # أي حفظ): المرشحون القريبون ومصيرهم وأسباب الرفض إلى flag_log.json.
+    # فشله تحذير منقّى فقط — لا يوقف البوت ولا يغيّر التنبيهات أو رموز الخروج.
+    if _FLAG_LOG_AVAILABLE:
+        try:
+            _flag_count = flag_log.log_flags(
+                results,
+                {"official": strong, "early": early_eligible,
+                 "breakout": breakout_eligible, "experimental": experimental_eligible},
+                {"official": fresh, "early": fresh_early,
+                 "breakout": fresh_breakout, "experimental": fresh_experimental},
+                {"market_regime": market_regime, "prev_alerted": prev_alerted,
+                 "open_positions": open_positions, "strong_symbols": strong_symbols,
+                 "adaptive_pass": adaptive_pass, "regime_allows": regime_allows,
+                 "meets_min_profit": meets_min_profit, "engine_key": _engine_key,
+                 "official_use_adaptive": OFFICIAL_USE_ADAPTIVE,
+                 "official_use_regime": OFFICIAL_USE_REGIME})
+            if _flag_count:
+                print(f"🚩 سُجّل {_flag_count} علم مرشح في flag_log.json")
+        except Exception as e:
+            print(f"⚠️ تعذّر تسجيل الأعلام هذه الدورة — البوت يكمل عاديًا: {_safe_error(e)}")
 
     # محاط بـ try/except عمدًا: أي استثناء غير متوقع هنا (وليس بس فشل جلب/حفظ الـGist،
     # ده متحكّم فيه جوه paper_trading.py نفسه) لازم يتسجل باللوق بس ولا يوقف main()
