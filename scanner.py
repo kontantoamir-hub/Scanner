@@ -6,8 +6,8 @@
 لإشارة شراء كاملة، كتحذير رادار بدون خطة دخول مؤكدة — لتفادي مشكلة "شراء القمة" حيث
 الإشارة الرسمية تصل بعد ما الحركة صارت واضحة للجميع.
 
-الإشارة المبكرة: نفس منطق النسخة القديمة بالضبط (squeeze / accumulation / divergence / momentum،
-عدد الأهداف = عدد الشروط المتحققة، SL = 2×ATR، تُقلَّم الأهداف عند أقرب مقاومة، وقالب الرسالة نفسه).
+الإشارة المبكرة: محفزات squeeze المفلتر بالاتجاه / accumulation، وعدد الشروط يحدد الثقة
+فقط، بينما الخطة موحدة عبر build_trade_plan (SL = 2×ATR وTP1 = 1.5R مقصوص عند المقاومة).
 تم حذف نظام early_v2 (Confluence بالنقاط) بالكامل.
 
 يضيف كذلك فلتر "إرهاق/امتداد زائد" (Overextension) يعاقب درجة الإشارات الرسمية نفسها لو
@@ -29,12 +29,14 @@ TTM Squeeze (التوقيت) + Open Interest/Funding Rate (فلتر ازدحام
 3) إدارة الصفقات المفتوحة (apply_trade_management على شموع مراقبة 5m):
    Breakeven عند +1R → إغلاق جزئي 50% عند TP1 → Trailing Stop يتبع السعر على العداء
    بهدف ممتد TP2، وSL لا يهبط أبدًا.
-4) طبقتا أمان عند انعكاس السوق: حماية انقلاب Regime العام (محسّنة بأدنى قاع مسجل) +
+4) طبقتا أمان عند انعكاس السوق: حماية انقلاب Regime العام (بالخسارة الحالية) +
    حارس الانعكاس المحلي لعملة كل صفقة (تقاطع EMA7/14 هابط مؤكد) يقفل نصف ربح الرابحة
    أو يخرج مبكرًا بالخاسرة الضعيفة قبل SL الكامل.
 """
 
+import math
 import os
+import re
 import sys
 import json
 import time
@@ -42,7 +44,45 @@ import traceback
 import datetime as dt
 import concurrent.futures
 import threading
+import uuid
 import requests
+
+
+# ---------------- تنقية الأسرار من السجلات والتنبيهات ----------------
+# أي رسالة خطأ قد تحمل رابط طلب يتضمن سر تيليجرام، أو ترويسة تفويض، أو سرًا آخر
+# من متغيرات البيئة. لا نطبع الاستثناء الخام أبدًا في مسارات الإرسال/الحفظ؛ نمرّره
+# على هذه الدالة أولًا، مع إبقاء نوع الخطأ وبقية التشخيص المفيد.
+
+def _redact_secrets(value):
+    """يحجب قيم الأسرار المعروفة وأنماطها الشائعة من أي نص قبل طباعته أو إرساله."""
+    text = "" if value is None else str(value)
+    secret_values = set()
+    for name in ("TELEGRAM_TOKEN", "GIST_TOKEN"):
+        secret = globals().get(name)
+        if secret and len(str(secret)) >= 8:
+            secret_values.add(str(secret))
+    for name, secret in os.environ.items():
+        if secret and len(secret) >= 8 and re.search(
+                r"(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|AUTHORIZATION|PRIVATE[_-]?KEY)",
+                name, re.IGNORECASE):
+            secret_values.add(secret)
+    for secret in sorted(secret_values, key=len, reverse=True):
+        text = text.replace(secret, "[محجوب]")
+    text = re.sub(r"(api\.telegram\.org/bot)[^/\s'\"]+", r"\1[محجوب]", text)
+    text = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[محجوب]", text)
+    text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+                  "[محجوب]", text)
+    text = re.sub(r"(?i)\b(authorization\s*[:=]\s*(?:token|bearer)?\s*)[^\s,;'\"]+",
+                  r"\1[محجوب]", text)
+    text = re.sub(
+        r"(?i)\b((?:access_token|auth_token|api_key|apikey|token|secret|password)=)[^&\s'\"]+",
+        r"\1[محجوب]", text)
+    return text
+
+
+def _safe_error(exc):
+    """صيغة تشخيصية آمنة للاستثناء: النوع والرسالة منقّاة من الأسرار."""
+    return f"{type(exc).__name__}: {_redact_secrets(exc)}"
 
 # استيراد محمي: أي عطل باستيراد وحدة المحفظة الوهمية (ملف مفقود، خطأ Syntax لاحق فيه...)
 # ما ينهارش السكانر الحقيقي، بس يعطّل ميزة المحفظة الوهمية لهذه التشغيلة فقط
@@ -51,13 +91,91 @@ try:
     _PAPER_TRADING_AVAILABLE = True
 except Exception as _paper_import_err:
     _PAPER_TRADING_AVAILABLE = False
-    print(f"⚠️ لم يتم تحميل وحدة المحفظة الوهمية (paper_trading.py) — ستُعطَّل هذه التشغيلة: {_paper_import_err}")
+    print(f"⚠️ لم يتم تحميل وحدة المحفظة الوهمية (paper_trading.py) — ستُعطَّل هذه التشغيلة: {_safe_error(_paper_import_err)}")
+
+# ---------- محلل إعدادات البيئة المركزي ----------
+# سلوك واحد متسق لكل الإعدادات: قيمة سليمة داخل المجال تُستخدم كما هي تمامًا،
+# وقيمة فاسدة أو غير منتهية أو خارج المجال أو غامضة تعود إلى الافتراضي الآمن
+# مع تحذير واضح في السجل. لا انهيار عند بدء التشغيل، ولا تعطيل صامت لحماية،
+# ولا تفسير معكوس لقيم التعطيل النصية ("false"/"no"/"off" تعني تعطيلًا فعلًا).
+
+def _env_warn(name, raw, default, reason):
+    print(f"⚠️ إعداد بيئة غير صالح {name}={raw!r} ({reason}) — استُخدم الافتراضي {default!r}")
+
+
+def _env_float(name, default, minimum=None, maximum=None,
+               min_exclusive=False, max_exclusive=False):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return float(default)
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        _env_warn(name, raw, default, "ليس رقمًا")
+        return float(default)
+    if not math.isfinite(value):
+        _env_warn(name, raw, default, "قيمة غير منتهية")
+        return float(default)
+    if minimum is not None and (value <= minimum if min_exclusive else value < minimum):
+        _env_warn(name, raw, default, f"خارج المجال الصالح (الحد الأدنى {minimum})")
+        return float(default)
+    if maximum is not None and (value >= maximum if max_exclusive else value > maximum):
+        _env_warn(name, raw, default, f"خارج المجال الصالح (الحد الأقصى {maximum})")
+        return float(default)
+    return value
+
+
+def _env_int(name, default, minimum=None, maximum=None):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return int(default)
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        _env_warn(name, raw, default, "ليس عددًا صحيحًا")
+        return int(default)
+    if not math.isfinite(value) or value != int(value):
+        _env_warn(name, raw, default, "ليس عددًا صحيحًا منتهيًا")
+        return int(default)
+    value = int(value)
+    if minimum is not None and value < minimum:
+        _env_warn(name, raw, default, f"خارج المجال الصالح (الحد الأدنى {minimum})")
+        return int(default)
+    if maximum is not None and value > maximum:
+        _env_warn(name, raw, default, f"خارج المجال الصالح (الحد الأقصى {maximum})")
+        return int(default)
+    return value
+
+
+def _env_bool(name, default):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return bool(default)
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    _env_warn(name, raw, default, "قيمة منطقية غامضة")
+    return bool(default)
+
+
+def _env_choice(name, default, choices):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    text = str(raw).strip().lower()
+    if text in choices:
+        return text
+    _env_warn(name, raw, default, f"ليس من القيم المسموحة {sorted(choices)}")
+    return default
+
 
 # ---------- الإعدادات (تُقرأ من متغيرات البيئة / GitHub Secrets) ----------
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-INTERVAL = os.environ.get("SCAN_INTERVAL", "1h")          # 15m / 1h / 4h / 1d
-DEPTH = int(os.environ.get("SCAN_DEPTH", "60"))            # عدد العملات للفحص العميق
+INTERVAL = _env_choice("SCAN_INTERVAL", "1h", {"15m", "1h", "4h", "1d"})          # 15m / 1h / 4h / 1d
+DEPTH = _env_int("SCAN_DEPTH", 60, 1, 1000)            # عدد العملات للفحص العميق
 SCAN_LIMIT = 400                                            # عدد الشموع التاريخية لكل عملة
 LIQUIDITY_FLOOR = 1_000_000                                 # أدنى سيولة 24س بالدولار
 
@@ -92,14 +210,14 @@ OBV_TREND_WINDOW = 10           # عدد الشموع لقياس اتجاه OBV 
 
 # ---------- إعدادات فلتر الإرهاق/الامتداد الزائد (Overextension) ----------
 EXTENSION_EMA_PERIOD = 50       # المتوسط المتحرك المرجعي لقياس "المسافة المقطوعة" عن خط الأساس
-EXTENSION_ATR_THRESHOLD = float(os.environ.get("EXTENSION_ATR_THRESHOLD", "3.0"))
+EXTENSION_ATR_THRESHOLD = _env_float("EXTENSION_ATR_THRESHOLD", 3.0, 0, 100, min_exclusive=True)
 # المسافة بين السعر وEMA50 بوحدات ATR — فوق هذا الحد يُعتبر السعر ممتدًا بشكل مفرط (احتمال شراء متأخر)
 
 # ---------- الإشارة الرسمية: خيارات تشغيل ----------
 # الإشارة الرسمية بمنطقها القديم بالضبط. الفلاتر الجديدة (النموذج التكيفي وسياسة market_regime) كانت تُطبَّق
 # على الرسمية في النسخة الحديثة فقط؛ هي معطّلة هنا افتراضيًا لتطابق الرسمية القديمة، ويمكن تفعيلها بـ=1.
-OFFICIAL_USE_ADAPTIVE = os.environ.get("OFFICIAL_USE_ADAPTIVE", "0") == "1"
-OFFICIAL_USE_REGIME = os.environ.get("OFFICIAL_USE_REGIME", "1") == "1"
+OFFICIAL_USE_ADAPTIVE = _env_bool("OFFICIAL_USE_ADAPTIVE", False)
+OFFICIAL_USE_REGIME = _env_bool("OFFICIAL_USE_REGIME", True)
 
 # ---------- إعدادات الإشارات المبكرة (انضغاط تقلب / تراكم صامت) ----------
 SQUEEZE_LOOKBACK = 20           # عدد الشموع لحساب متوسط عرض نطاق Bollinger
@@ -112,7 +230,7 @@ ACCUM_FLOW_RATIO_MIN = 0.3      # أدنى نسبة صافي تدفق شراء (
 BREAKOUT_LOOKBACK = 10          # عدد الشموع للبحث فيها عن أعلى قمة سابقة قبل الاختراق
 BREAKOUT_VOL_MULT = 1.3         # الحجم الحالي يجب أن يتجاوز متوسط الحجم بهذا المضاعف
 BREAKOUT_MIN_ATR_PCT = 0.08     # أدنى نسبة تقلب (ATR%) لقبول إشارة الانفجار
-BREAKOUT_SL_ATR_MULT = float(os.environ.get("BREAKOUT_SL_ATR_MULT", "1.5"))  # (كان 1.8 ثابتة بالكود)
+BREAKOUT_SL_ATR_MULT = _env_float("BREAKOUT_SL_ATR_MULT", 1.5, 0, 10, min_exclusive=True)  # (كان 1.8 ثابتة بالكود)
 
 # ---------- إعدادات الإشارة التجريبية (Ichimoku + تأكيد حجم + دعم/مقاومة + MFI + فلتر ATR) ----------
 ICHIMOKU_TENKAN_PERIOD = 9
@@ -122,9 +240,9 @@ MFI_PERIOD = 14
 MFI_MIN = 20                     # تحت هذا المستوى تدفق أموال ضعيف جدًا (تشبع بيعي) رغم أي تقاطع
 MFI_MAX = 75                     # فوق هذا المستوى تدفق شرائي مبالغ فيه (خطر ارتداد قريب)
 EXPERIMENTAL_VOL_MULT = 1.1      # الحجم الحالي يجب أن يتجاوز متوسطه بهذا المضاعف لتأكيد الإشارة
-EXPERIMENTAL_MIN_ATR_PCT = float(os.environ.get("EXPERIMENTAL_MIN_ATR_PCT", "0.1"))
+EXPERIMENTAL_MIN_ATR_PCT = _env_float("EXPERIMENTAL_MIN_ATR_PCT", 0.1, 0, 100)
 # أدنى نسبة تقلب (ATR%) لقبول الإشارة التجريبية -- تفادي الدخول بأسواق شبه راكدة الحركة
-EXPERIMENTAL_SL_ATR_MULT = float(os.environ.get("EXPERIMENTAL_SL_ATR_MULT", "1.5"))
+EXPERIMENTAL_SL_ATR_MULT = _env_float("EXPERIMENTAL_SL_ATR_MULT", 1.5, 0, 10, min_exclusive=True)
 
 # ---------- الإشارة التجريبية (النسخة الجديدة): نظام Confluence من 5 مؤشرات احترافية ----------
 # الأدوار: Anchored VWAP = السياق | Volume Profile = المستويات | CVD = التأكيد |
@@ -133,36 +251,39 @@ EXPERIMENTAL_SL_ATR_MULT = float(os.environ.get("EXPERIMENTAL_SL_ATR_MULT", "1.5
 EXPERIMENTAL_ENGINE_VERSION = "confluence_v1"
 
 # 1) Anchored VWAP — يُثبَّت على أدنى قاع محوري (Swing Low) مؤكَّد خلال النافذة
-AVWAP_ANCHOR_LOOKBACK = int(os.environ.get("AVWAP_ANCHOR_LOOKBACK", "120"))   # عدد الشموع للبحث عن القاع المرجعي
+AVWAP_ANCHOR_LOOKBACK = _env_int("AVWAP_ANCHOR_LOOKBACK", 120, 1, 5000)   # عدد الشموع للبحث عن القاع المرجعي
 AVWAP_PIVOT_SPAN = 3                                                           # شموع على كل جانب لتأكيد القاع المحوري
 AVWAP_MIN_ANCHOR_BARS = 12                                                     # أقل عمر للمرساة (وإلا VWAP≈السعر بلا معنى)
-AVWAP_MAX_DIST_ATR = float(os.environ.get("AVWAP_MAX_DIST_ATR", "6.0"))       # أقصى بعد للسعر فوق AVWAP بوحدات ATR (منع مطاردة الصعود)
+AVWAP_MAX_DIST_ATR = _env_float("AVWAP_MAX_DIST_ATR", 6.0, 0, 100, min_exclusive=True)       # أقصى بعد للسعر فوق AVWAP بوحدات ATR (منع مطاردة الصعود)
 
 # 2) Volume Profile — POC / VAH / VAL
-VP_LOOKBACK = int(os.environ.get("VP_LOOKBACK", "100"))                        # شموع بناء البروفايل
-VP_BINS = int(os.environ.get("VP_BINS", "40"))                                 # عدد المستويات السعرية
+VP_LOOKBACK = _env_int("VP_LOOKBACK", 100, 1, 5000)                        # شموع بناء البروفايل
+VP_BINS = _env_int("VP_BINS", 40, 1, 1000)                                 # عدد المستويات السعرية
 VP_VALUE_AREA_PCT = 0.70                                                       # نسبة الحجم داخل Value Area
 VP_RECLAIM_LOOKBACK = 5                                                        # شموع للبحث عن خروج سابق من منطقة القيمة قبل العودة
-VP_MAX_ABOVE_VAH_ATR = float(os.environ.get("VP_MAX_ABOVE_VAH_ATR", "2.0"))   # أبعد من هذا فوق VAH = ممتد (لا مطاردة)
+VP_MAX_ABOVE_VAH_ATR = _env_float("VP_MAX_ABOVE_VAH_ATR", 2.0, 0, 100, min_exclusive=True)   # أبعد من هذا فوق VAH = ممتد (لا مطاردة)
 
 # 3) CVD (Cumulative Volume Delta) من taker_buy_base لكل شمعة (بدون أي طلب إضافي)
-CVD_WINDOW = int(os.environ.get("CVD_WINDOW", "20"))
+CVD_WINDOW = _env_int("CVD_WINDOW", 20, 1, 1000)
 CVD_RECENT = 3                                                                 # آخر شموع يجب أن يكون صافي دلتاها موجبًا
-CVD_DIV_TOL = float(os.environ.get("CVD_DIV_TOL", "0.05"))                     # فجوة CVD عن قمته (كنسبة من حجم النافذة) تُعتبر Bearish Divergence لو السعر عند قمة
+CVD_DIV_TOL = _env_float("CVD_DIV_TOL", 0.05, 0, 10)                     # فجوة CVD عن قمته (كنسبة من حجم النافذة) تُعتبر Bearish Divergence لو السعر عند قمة
 
 # 4) TTM Squeeze (Bollinger داخل Keltner) + Momentum (Linear Regression)
 TTM_LENGTH = 20
 TTM_BB_MULT = 2.0
 TTM_KC_MULT = 1.5
-TTM_FIRE_LOOKBACK = int(os.environ.get("TTM_FIRE_LOOKBACK", "3"))             # آخر X شموع يُقبل فيها انفجار الانضغاط
-TTM_MIN_SQUEEZE_BARS = int(os.environ.get("TTM_MIN_SQUEEZE_BARS", "4"))       # أقل مدة انضغاط قبل الانفجار
+TTM_FIRE_LOOKBACK = _env_int("TTM_FIRE_LOOKBACK", 3, 0, 1000)             # آخر X شموع يُقبل فيها انفجار الانضغاط
+TTM_MIN_SQUEEZE_BARS = _env_int("TTM_MIN_SQUEEZE_BARS", 4, 0, 1000)       # أقل مدة انضغاط قبل الانفجار
 TTM_WINDOW_BARS = 160                                                          # نافذة الحساب (كفاية للإحماء + الفحص)
 
 # 5) Open Interest + Funding Rate (عقود دائمة) — فلتر ازدحام اختياري، يفشل بأمان (محايد) لو البيانات غير متاحة
-EXPERIMENTAL_USE_DERIVATIVES = os.environ.get("EXPERIMENTAL_USE_DERIVATIVES", "1") != "0"
-FUNDING_HIGH = float(os.environ.get("FUNDING_HIGH", "0.0003"))                 # 0.03% لكل 8 ساعات = تمويل مرتفع
-FUNDING_EXTREME = float(os.environ.get("FUNDING_EXTREME", "0.0010"))           # 0.10% = ازدحام Long شديد (رفض مباشر)
-OI_RISE_PCT = float(os.environ.get("OI_RISE_PCT", "3.0"))                      # ارتفاع OI% خلال DERIV_OI_BARS شموع
+EXPERIMENTAL_USE_DERIVATIVES = _env_bool("EXPERIMENTAL_USE_DERIVATIVES", True)
+FUNDING_HIGH = _env_float("FUNDING_HIGH", 0.0003, 0, 1)                 # 0.03% لكل 8 ساعات = تمويل مرتفع
+FUNDING_EXTREME = _env_float("FUNDING_EXTREME", 0.0010, 0, 1)           # 0.10% = ازدحام Long شديد (رفض مباشر)
+OI_RISE_PCT = _env_float("OI_RISE_PCT", 3.0, 0, 1000)
+if FUNDING_EXTREME < FUNDING_HIGH:
+    print("⚠️ FUNDING_EXTREME أصغر من FUNDING_HIGH — استُخدم الافتراضيان")
+    FUNDING_HIGH, FUNDING_EXTREME = 0.0003, 0.0010                      # ارتفاع OI% خلال DERIV_OI_BARS شموع
 DERIV_OI_BARS = 6
 DERIV_TIMEOUT = 6                                                              # ثوانٍ، بدون إعادة محاولة (حتى لا يبطئ المسح لو الموقع محجوب)
 DERIV_MAX_PROVIDER_FAILS = 3                                                   # بعد هذا العدد من الفشل المتتالي يُتخطى المزوّد لباقي التشغيلة
@@ -172,7 +293,7 @@ OKX_BASE = "https://www.okx.com"
 # ---------------- إعدادات الحد الأدنى لنسبة الربح المستهدفة ----------------
 # لا تُرسل أي إشارة (رسمية أو مبكرة) إلا لو كانت نسبة الربح المتوقعة عند أول هدف (TP1)
 # مقارنة بسعر الدخول >= هذه النسبة% — لتفادي إشارات ذات هدف قريب جدًا لا يستحق الدخول
-MIN_PROFIT_PCT = float(os.environ.get("MIN_PROFIT_PCT", "1.0"))
+MIN_PROFIT_PCT = _env_float("MIN_PROFIT_PCT", 1.0, 0, 1000)
 
 # ---------------- إعدادات أهداف الإشارات المبكرة (تقديرية، أقل ثقة من الإشارة الرسمية) ----------------
 # وقف خسارة أوسع من الإشارة الرسمية (1.5×ATR) لأن نقطة الدخول أقل دقة والتقلب حولها أعلى
@@ -183,12 +304,12 @@ EARLY_SL_ATR_MULT = 2.0
 # وزن "الزخم المتفق عليه" (EMA trend + MACD) في نظام score — كانا يُحسبان كعاملين منفصلين
 # رغم ارتباطهما الوثيق (كلاهما يقيس نفس ظاهرة الزخم تقريبًا)، فيُعطى الزخم وزنًا مضاعفًا
 # بدون قصد. الآن لو اتفقا يُعطيان وزنًا واحدًا مجمّعًا (1.5 بدل 2)، ولو اختلفا فالنتيجة صفر كالسابق.
-MOMENTUM_AGREE_WEIGHT = float(os.environ.get("MOMENTUM_AGREE_WEIGHT", "1.5"))
+MOMENTUM_AGREE_WEIGHT = _env_float("MOMENTUM_AGREE_WEIGHT", 1.5, 0, 10)
 
 # نطاق حيادي حول الصفر (%) لتصنيف نتيجة الصفقة النهائية "بدون تغيير حقيقي" بدل ربح/خسارة
 # صريحين — يُستخدم في compute_stats لتفادي تصنيف صفقة لمست TP1 ثم رجعت لنقطة قريبة من
 # الصفر كـ"فوز" (المشكلة التي حُدِّدت بالمراجعة الخارجية للكود)
-BREAKEVEN_BAND_PCT = float(os.environ.get("BREAKEVEN_BAND_PCT", "0.1"))
+BREAKEVEN_BAND_PCT = _env_float("BREAKEVEN_BAND_PCT", 0.1, 0, 100)
 
 # ---------- إعدادات market_regime (نظام السوق العام، مرجعه BTCUSDT) ----------
 # مؤشر تشخيصي يُحسب مرة واحدة فقط لكل دورة مسح (وليس لكل عملة) ويُسجَّل مع كل صفقة
@@ -200,12 +321,15 @@ MARKET_REGIME_SLOPE_LOOKBACK = 10   # عدد الشموع للمقارنة (حا
 # Hysteresis: الدخول في "ranging" عندما ينزل ADX تحت ENTER، والخروج منه فقط عندما يصعد فوق EXIT.
 # بينهما تبقى الحالة السابقة (تُعاد محاكاتها على تاريخ الشموع، فلا حاجة لتخزين حالة بين التشغيلات).
 # مستقلة عن ADX_THRESHOLD حتى لا يتأثر فلتر "السوق العرضي" الخاص بكل عملة.
-REGIME_ADX_ENTER_RANGING = float(os.environ.get("REGIME_ADX_ENTER_RANGING", "18"))
-REGIME_ADX_EXIT_RANGING = float(os.environ.get("REGIME_ADX_EXIT_RANGING", "22"))
+REGIME_ADX_ENTER_RANGING = _env_float("REGIME_ADX_ENTER_RANGING", 18, 0, 100)
+REGIME_ADX_EXIT_RANGING = _env_float("REGIME_ADX_EXIT_RANGING", 22, 0, 100)
 # حد أدنى لميل EMA50 (نسبة مئوية خلال MARKET_REGIME_SLOPE_LOOKBACK شمعة)؛ أقل منه = ranging
-REGIME_MIN_SLOPE_PCT = float(os.environ.get("REGIME_MIN_SLOPE_PCT", "0.10"))
+REGIME_MIN_SLOPE_PCT = _env_float("REGIME_MIN_SLOPE_PCT", 0.10, 0, 100)
 # عدد التأكيدات المطلوبة من اثنين: (السعر على نفس جهة EMA50) و(+DI/-DI بنفس الاتجاه). 0 = تعطيل التأكيد
-REGIME_MIN_CONFIRMS = int(os.environ.get("REGIME_MIN_CONFIRMS", "1"))
+REGIME_MIN_CONFIRMS = _env_int("REGIME_MIN_CONFIRMS", 1, 0, 2)
+if REGIME_ADX_ENTER_RANGING >= REGIME_ADX_EXIT_RANGING:
+    print("⚠️ عتبتا ADX للنظام غير مرتبتين (الدخول يجب أن يسبق الخروج) — استُخدم الافتراضيان")
+    REGIME_ADX_ENTER_RANGING, REGIME_ADX_EXIT_RANGING = 18.0, 22.0
 
 # ---------- سياسة التداول حسب market_regime (فلتر فعلي) ----------
 # allow  = السماح بالإشارة كما هي
@@ -215,18 +339,29 @@ REGIME_MIN_CONFIRMS = int(os.environ.get("REGIME_MIN_CONFIRMS", "1"))
 # regime غير معروف (None) = السماح دائمًا (fail-open) حتى لا يتعطل البوت بسبب فشل جلب BTC.
 # للتعديل بدون تغيير الكود: REGIME_POLICY_JSON='{"ranging":{"breakout":"block"}}' (يُدمج فوق الافتراضي)
 # ولإيقاف الفلتر كليًا: REGIME_FILTER_ENABLED=0
-REGIME_FILTER_ENABLED = os.environ.get("REGIME_FILTER_ENABLED", "1") != "0"
-REGIME_STRICT_MIN_SCORE_OFFICIAL = float(os.environ.get("REGIME_STRICT_MIN_SCORE_OFFICIAL", "2.5"))
+REGIME_FILTER_ENABLED = _env_bool("REGIME_FILTER_ENABLED", True)
+REGIME_STRICT_MIN_SCORE_OFFICIAL = _env_float("REGIME_STRICT_MIN_SCORE_OFFICIAL", 2.5, 0, 10)
 REGIME_POLICY = {
     "trending_up":   {"official": "allow",  "early": "allow",  "breakout": "allow",  "experimental": "allow"},
     "ranging":       {"official": "strict", "early": "strict", "breakout": "strict", "experimental": "strict"},
     "trending_down": {"official": "block",  "early": "block",  "breakout": "block",  "experimental": "block"},
 }
 try:
-    for _reg, _pol in json.loads(os.environ.get("REGIME_POLICY_JSON", "{}") or "{}").items():
-        REGIME_POLICY.setdefault(_reg, {}).update(_pol)
+    _policy_override = json.loads(os.environ.get("REGIME_POLICY_JSON", "{}") or "{}")
+    if not isinstance(_policy_override, dict):
+        raise ValueError("السياسة يجب أن تكون قاموسًا")
+    _merged_policy = {reg: dict(pol) for reg, pol in REGIME_POLICY.items()}
+    for _reg, _pol in _policy_override.items():
+        if _reg not in REGIME_POLICY or not isinstance(_pol, dict):
+            raise ValueError(f"نظام سوق غير معروف أو سياسة غير صالحة: {_reg}")
+        for _kind, _action in _pol.items():
+            if _kind not in ("official", "early", "breakout", "experimental") \
+                    or _action not in ("allow", "strict", "block"):
+                raise ValueError(f"إجراء سياسة غير صالح: {_reg}/{_kind}={_action}")
+            _merged_policy[_reg][_kind] = _action
+    REGIME_POLICY = _merged_policy
 except Exception as _e:
-    print(f"⚠️ REGIME_POLICY_JSON غير صالح — استُخدمت السياسة الافتراضية: {_e}")
+    print(f"⚠️ REGIME_POLICY_JSON غير صالح — استُخدمت السياسة الافتراضية كاملة: {_safe_error(_e)}")
 
 # ---------- نظام السوق الاحترافي (Composite Regime) ----------
 # REGIME_MODEL="legacy" يعيد السلوك القديم حرفيًا (ADX + ميل EMA50 على BTC فقط).
@@ -237,31 +372,42 @@ except Exception as _e:
 #   structure = هيكل السوق (HH/HL مقابل LH/LL + كسر آخر قمة/قاع) -- يسبق EMA في كشف الانعكاس
 #   breadth   = اتساع السوق: نسبة الصاعدين 24س + نسبة العملات فوق EMA50 (للعملات البديلة)
 # التقلب (Volatility Regime) لا يصوّت على الاتجاه: يضبط risk_mult ويشدّد السياسة عند "extreme".
-REGIME_MODEL = os.environ.get("REGIME_MODEL", "pro").strip().lower()
-REGIME_FETCH_LIMIT = int(os.environ.get("REGIME_FETCH_LIMIT", "1000"))   # شموع BTC على إطار السكانر (لنسبة التقلب المئوية)
-REGIME_W_PRIMARY = float(os.environ.get("REGIME_W_PRIMARY", "1.0"))
-REGIME_W_HTF = float(os.environ.get("REGIME_W_HTF", "1.5"))
-REGIME_W_HTF2 = float(os.environ.get("REGIME_W_HTF2", "1.0"))
-REGIME_W_STRUCTURE = float(os.environ.get("REGIME_W_STRUCTURE", "1.0"))
-REGIME_W_BREADTH = float(os.environ.get("REGIME_W_BREADTH", "1.0"))
-REGIME_UP_SCORE = float(os.environ.get("REGIME_UP_SCORE", "0.35"))       # الدرجة >= هذا = trending_up
-REGIME_DOWN_SCORE = float(os.environ.get("REGIME_DOWN_SCORE", "-0.35"))  # الدرجة <= هذا = trending_down
+REGIME_MODEL = _env_choice("REGIME_MODEL", "pro", {"pro", "legacy"})
+REGIME_FETCH_LIMIT = _env_int("REGIME_FETCH_LIMIT", 1000, 1, 5000)   # شموع BTC على إطار السكانر (لنسبة التقلب المئوية)
+REGIME_W_PRIMARY = _env_float("REGIME_W_PRIMARY", 1.0, 0, 100)
+REGIME_W_HTF = _env_float("REGIME_W_HTF", 1.5, 0, 100)
+REGIME_W_HTF2 = _env_float("REGIME_W_HTF2", 1.0, 0, 100)
+REGIME_W_STRUCTURE = _env_float("REGIME_W_STRUCTURE", 1.0, 0, 100)
+REGIME_W_BREADTH = _env_float("REGIME_W_BREADTH", 1.0, 0, 100)
+REGIME_UP_SCORE = _env_float("REGIME_UP_SCORE", 0.35, -1, 1)       # الدرجة >= هذا = trending_up
+REGIME_DOWN_SCORE = _env_float("REGIME_DOWN_SCORE", -0.35, -1, 1)  # الدرجة <= هذا = trending_down
 # Veto الفريم الأعلى: لا نعلن trending_up ضد فريم أعلى هابط (ولا trending_down ضد فريم أعلى صاعد) -> ranging
-REGIME_HTF_VETO = os.environ.get("REGIME_HTF_VETO", "1") != "0"
+REGIME_HTF_VETO = _env_bool("REGIME_HTF_VETO", True)
 # أسرع في التحوّط من العودة للمخاطرة: لو primary هابط وهيكل السوق غير صاعد والفريم الأعلى غير صاعد -> trending_down
 # حتى لو الدرجة الكلية لم تصل العتبة (Asymmetry: التحوّط السريع، والعودة البطيئة المؤكدة)
-REGIME_FAST_DERISK = os.environ.get("REGIME_FAST_DERISK", "1") != "0"
-REGIME_PIVOT_SPAN = int(os.environ.get("REGIME_PIVOT_SPAN", "3"))
-REGIME_STRUCTURE_LOOKBACK = int(os.environ.get("REGIME_STRUCTURE_LOOKBACK", "150"))
-REGIME_BREADTH_BAND = float(os.environ.get("REGIME_BREADTH_BAND", "0.20"))  # انحراف عن 50% يعطي صوتًا كاملًا
-REGIME_BREADTH_MIN_TICKERS = int(os.environ.get("REGIME_BREADTH_MIN_TICKERS", "30"))
-REGIME_BREADTH_MIN_RESULTS = int(os.environ.get("REGIME_BREADTH_MIN_RESULTS", "15"))
+REGIME_FAST_DERISK = _env_bool("REGIME_FAST_DERISK", True)
+REGIME_PIVOT_SPAN = _env_int("REGIME_PIVOT_SPAN", 3, 1, 50)
+REGIME_STRUCTURE_LOOKBACK = _env_int("REGIME_STRUCTURE_LOOKBACK", 150, 1, 5000)
+REGIME_BREADTH_BAND = _env_float("REGIME_BREADTH_BAND", 0.20, 0, 1, min_exclusive=True)  # انحراف عن 50% يعطي صوتًا كاملًا
+REGIME_BREADTH_MIN_TICKERS = _env_int("REGIME_BREADTH_MIN_TICKERS", 30, 1, 10000)
+REGIME_BREADTH_MIN_RESULTS = _env_int("REGIME_BREADTH_MIN_RESULTS", 15, 1, 10000)
 # Volatility regime: النسبة المئوية لـ ATR% الحالي داخل تاريخ آخر REGIME_FETCH_LIMIT شمعة
-REGIME_VOL_LOW_PCT = float(os.environ.get("REGIME_VOL_LOW_PCT", "20"))
-REGIME_VOL_HIGH_PCT = float(os.environ.get("REGIME_VOL_HIGH_PCT", "80"))
-REGIME_VOL_EXTREME_PCT = float(os.environ.get("REGIME_VOL_EXTREME_PCT", "95"))
+REGIME_VOL_LOW_PCT = _env_float("REGIME_VOL_LOW_PCT", 20, 0, 100)
+REGIME_VOL_HIGH_PCT = _env_float("REGIME_VOL_HIGH_PCT", 80, 0, 100)
+REGIME_VOL_EXTREME_PCT = _env_float("REGIME_VOL_EXTREME_PCT", 95, 0, 100)
 # عند extreme: allow -> strict و strict -> block ("لا تتداول في سوق فوضوي"). 0 = تعطيل.
-REGIME_VOL_ESCALATE = os.environ.get("REGIME_VOL_ESCALATE", "1") != "0"
+REGIME_VOL_ESCALATE = _env_bool("REGIME_VOL_ESCALATE", True)
+if not (REGIME_VOL_LOW_PCT < REGIME_VOL_HIGH_PCT < REGIME_VOL_EXTREME_PCT):
+    print("⚠️ عتبات تقلب النظام غير مرتبة تصاعديًا — استُخدمت الافتراضيات")
+    REGIME_VOL_LOW_PCT, REGIME_VOL_HIGH_PCT, REGIME_VOL_EXTREME_PCT = 20.0, 80.0, 95.0
+if REGIME_DOWN_SCORE >= REGIME_UP_SCORE:
+    print("⚠️ عتبتا درجة النظام غير مرتبتين — استُخدم الافتراضيان")
+    REGIME_UP_SCORE, REGIME_DOWN_SCORE = 0.35, -0.35
+if (REGIME_W_PRIMARY + REGIME_W_HTF + REGIME_W_HTF2
+        + REGIME_W_STRUCTURE + REGIME_W_BREADTH) <= 0:
+    print("⚠️ كل أوزان النظام صفر — استُخدمت الأوزان الافتراضية")
+    REGIME_W_PRIMARY, REGIME_W_HTF, REGIME_W_HTF2 = 1.0, 1.5, 1.0
+    REGIME_W_STRUCTURE, REGIME_W_BREADTH = 1.0, 1.0
 # مضاعف مخاطرة مقترح حسب التقلب -- يُسجَّل مع كل صفقة (regime_risk_mult)؛ هذا الملف لا يحدد حجم المراكز
 REGIME_RISK_MULT = {"low": 1.0, "normal": 1.0, "high": 0.75, "extreme": 0.5}
 
@@ -279,18 +425,18 @@ REGIME_RISK_MULT = {"low": 1.0, "normal": 1.0, "high": 0.75, "extreme": 0.5}
 #      محلي لعملة الصفقة نفسها (تقاطع EMA7/EMA14 هابط مؤكد) ينقل SL لقفل نصف الربح للرابحة
 #      أو يخرج مبكرًا للخاسرة الضعيفة قبل ضرب SL كاملًا.
 # كل المستويات قابلة للتعطيل/الضبط بمتغيرات البيئة بدون تعديل الكود.
-TM_ENABLED = os.environ.get("TM_ENABLED", "1") != "0"
-TM_BE_TRIGGER_R = float(os.environ.get("TM_BE_TRIGGER_R", "1.0"))     # نقل SL للتعادل عند +1R
-TM_PARTIAL_TP_R = float(os.environ.get("TM_PARTIAL_TP_R", "1.5"))     # TP1 الموحد لكل الأنواع = 1.5R
-TM_PARTIAL_RATIO = float(os.environ.get("TM_PARTIAL_RATIO", "0.5"))   # نسبة الإغلاق عند TP1 (النصف)
-TM_RUNNER_TP_R = float(os.environ.get("TM_RUNNER_TP_R", "1.5"))       # هدف العداء الممتد = TP1 + 1.5R
-TM_TRAIL_R_MULT = float(os.environ.get("TM_TRAIL_R_MULT", "1.0"))     # مسافة Trailing = 1R من أعلى قمة
+TM_ENABLED = _env_bool("TM_ENABLED", True)
+TM_BE_TRIGGER_R = _env_float("TM_BE_TRIGGER_R", 1.0, 0, 10, min_exclusive=True)     # نقل SL للتعادل عند +1R
+TM_PARTIAL_TP_R = _env_float("TM_PARTIAL_TP_R", 1.5, 0, 20, min_exclusive=True)     # TP1 الموحد لكل الأنواع = 1.5R
+TM_PARTIAL_RATIO = _env_float("TM_PARTIAL_RATIO", 0.5, 0, 1, min_exclusive=True, max_exclusive=True)   # نسبة الإغلاق عند TP1 (النصف)
+TM_RUNNER_TP_R = _env_float("TM_RUNNER_TP_R", 1.5, 0, 20, min_exclusive=True)       # هدف العداء الممتد = TP1 + 1.5R
+TM_TRAIL_R_MULT = _env_float("TM_TRAIL_R_MULT", 1.0, 0, 10, min_exclusive=True)     # مسافة Trailing = 1R من أعلى قمة
 
 # أدنى نسبة مكافأة/مخاطرة (Reward/Risk) مقبولة بعد تقليم TP1 عند المقاومة — لو القص أسقط
 # RR تحت هذا الحد تُرفض الخطة كليًا (لا إشارة بدون حافة ربح حقيقية). يُطبَّق على الأنواع الأربعة
 # بشكل موحد بدل الأنظمة المتفاوتة سابقًا (الرسمية/الانفجار/التجريبية كانت TP=1R أي RR=1 مع
 # إمكانية أن يصبح أقل بعد القص — حافة زائفة لا تساوي مخاطرتها).
-MIN_RR = float(os.environ.get("MIN_RR", "1.0"))
+MIN_RR = _env_float("MIN_RR", 1.0, 0, 20, min_exclusive=True)
 
 # ---------------- حماية انعكاس العملة نفسها (Coin-Level Reversal Guard) ----------------
 # الحماية من انقلاب Regime العام (BTC) لا تكفي: عملة الصفقة قد تنعكس وحدها بينما السوق العام
@@ -301,11 +447,11 @@ MIN_RR = float(os.environ.get("MIN_RR", "1.0"))
 #   صفقة رابحة >= REVERSAL_PROFIT_LOCK_R×R  -> يُنقل SL لقفل نصف الربح الحالي (يصعد فقط)
 #   صفقة خاسرة بأقل من REVERSAL_EXIT_MAX_LOSS_R×R -> خروج مبكر (REVERSAL_EXIT) بدل انتظار SL كاملًا
 #   بينهما -> شدّ SL للتعادل فقط لو لم يُنفَّذ بعد (BE الاحتياطي)
-REVERSAL_CHECK_ENABLED = os.environ.get("REVERSAL_CHECK_ENABLED", "1") != "0"
-REVERSAL_MIN_HOURS = float(os.environ.get("REVERSAL_MIN_HOURS", "2"))        # لا فحص قبل هذا العمر
-REVERSAL_PROFIT_LOCK_R = float(os.environ.get("REVERSAL_PROFIT_LOCK_R", "0.5"))
-REVERSAL_EXIT_MAX_LOSS_R = float(os.environ.get("REVERSAL_EXIT_MAX_LOSS_R", "0.6"))
-REVERSAL_CANDLE_LIMIT = int(os.environ.get("REVERSAL_CANDLE_LIMIT", "60"))
+REVERSAL_CHECK_ENABLED = _env_bool("REVERSAL_CHECK_ENABLED", True)
+REVERSAL_MIN_HOURS = _env_float("REVERSAL_MIN_HOURS", 2, 0, 10000)        # لا فحص قبل هذا العمر
+REVERSAL_PROFIT_LOCK_R = _env_float("REVERSAL_PROFIT_LOCK_R", 0.5, 0, 10)
+REVERSAL_EXIT_MAX_LOSS_R = _env_float("REVERSAL_EXIT_MAX_LOSS_R", 0.6, 0, 10, min_exclusive=True)
+REVERSAL_CANDLE_LIMIT = _env_int("REVERSAL_CANDLE_LIMIT", 60, 30, 1000)
 
 
 # ---------------- دوال المؤشرات الفنية ----------------
@@ -328,14 +474,17 @@ def rsi(values, period=14):
             losses -= d
     avg_gain, avg_loss = gains / period, losses / period
     out = [None] * period
-    out.append(100 - (100 / (1 + (avg_gain / (avg_loss or 1e-9)))))
+    # سوق ثابت تمامًا (لا مكاسب ولا خسائر) = قيمة محايدة 50، لا تشبع بيعي زائف
+    out.append(50.0 if avg_gain == 0 and avg_loss == 0
+               else 100 - (100 / (1 + (avg_gain / (avg_loss or 1e-9)))))
     for i in range(period + 1, len(values)):
         d = values[i] - values[i - 1]
         gain = d if d > 0 else 0
         loss = -d if d < 0 else 0
         avg_gain = (avg_gain * (period - 1) + gain) / period
         avg_loss = (avg_loss * (period - 1) + loss) / period
-        out.append(100 - (100 / (1 + avg_gain / (avg_loss or 1e-9))))
+        out.append(50.0 if avg_gain == 0 and avg_loss == 0
+                   else 100 - (100 / (1 + avg_gain / (avg_loss or 1e-9))))
     return out
 
 
@@ -650,7 +799,9 @@ def mfi(highs, lows, closes, vols, period=MFI_PERIOD):
                 pos_flow += raw_flow[j]
             elif typical[j] < typical[j - 1]:
                 neg_flow += raw_flow[j]
-        if neg_flow == 0:
+        if pos_flow == 0 and neg_flow == 0:
+            out[i] = 50.0  # لا تدفق أصلًا = محايد، لا تشبع شرائي زائف
+        elif neg_flow == 0:
             out[i] = 100.0
         elif pos_flow == 0:
             out[i] = 0.0
@@ -969,6 +1120,7 @@ def ttm_squeeze_signal(highs, lows, closes):
 _DERIV_LOCK = threading.Lock()
 _DERIV_FAILS = {"binance": 0, "okx": 0}
 _DERIV_CACHE = {}
+_DERIV_KEY_LOCKS = {}
 _DERIV_STATS = {"ok": 0, "partial": 0, "unavailable": 0, "crowded": 0}
 
 
@@ -1031,17 +1183,21 @@ def _fetch_okx_deriv(symbol):
 
 
 def fetch_derivatives(symbol, interval):
-    """Funding + تغيّر OI. لا ترفع استثناءً أبدًا؛ ترجع None لو غير متاح. مُخزَّنة مؤقتًا طوال التشغيلة."""
+    """Funding + تغيّر OI. لا ترفع استثناءً أبدًا؛ ترجع None لو غير متاح. مُخزَّنة مؤقتًا طوال التشغيلة.
+    قفل لكل مفتاح يمنع ازدواج الطلب نفسه من خيوط متوازية دون تسلسل كل الرموز."""
     key = (symbol, interval)
-    if key in _DERIV_CACHE:
-        return _DERIV_CACHE[key]
-    result = None
-    try:
-        result = _fetch_binance_deriv(symbol, interval) or _fetch_okx_deriv(symbol)
-    except Exception:
+    with _DERIV_LOCK:
+        key_lock = _DERIV_KEY_LOCKS.setdefault(key, threading.Lock())
+    with key_lock:
+        if key in _DERIV_CACHE:
+            return _DERIV_CACHE[key]
         result = None
-    _DERIV_CACHE[key] = result
-    return result
+        try:
+            result = _fetch_binance_deriv(symbol, interval) or _fetch_okx_deriv(symbol)
+        except Exception:
+            result = None
+        _DERIV_CACHE[key] = result
+        return result
 
 
 def derivatives_verdict(deriv, price_change_pct):
@@ -1051,16 +1207,26 @@ def derivatives_verdict(deriv, price_change_pct):
     """
     if not deriv or deriv.get("funding") is None:
         return {"status": "unavailable", "crowded": False, "clean": False, "reason": None}
-    f = deriv["funding"]
-    oi = deriv.get("oi_change_pct")
+    try:
+        f = float(deriv["funding"])
+        oi = None if deriv.get("oi_change_pct") is None else float(deriv["oi_change_pct"])
+        price_change_pct = None if price_change_pct is None else float(price_change_pct)
+    except (TypeError, ValueError):
+        return {"status": "unavailable", "crowded": False, "clean": False, "reason": None}
+    if not math.isfinite(f) or (oi is not None and not math.isfinite(oi)):
+        return {"status": "unavailable", "crowded": False, "clean": False, "reason": None}
+    if price_change_pct is not None and not math.isfinite(price_change_pct):
+        price_change_pct = None
     crowded, reason = False, None
     if f >= FUNDING_EXTREME:
         crowded, reason = True, "funding_extreme"
     elif (f >= FUNDING_HIGH and oi is not None and oi >= OI_RISE_PCT
           and price_change_pct is not None and price_change_pct > 0):
         crowded, reason = True, "long_crowded"
+    # النظافة نقطة إيجابية لا تُمنح إلا ببيانات مكتملة (تمويل + تغير اهتمام مفتوح)؛
+    # الجزئية محايدة: لا رفض ولا نقطة، كما يعد شرح الدرجة نفسه
     return {"status": "ok" if oi is not None else "partial", "crowded": crowded,
-            "clean": not crowded, "reason": reason}
+            "clean": oi is not None and not crowded, "reason": reason}
 
 
 # ---------------- الدمج: نظام Confluence ----------------
@@ -1286,8 +1452,10 @@ def score_at(i, ind, apply_extra_filters=True):
             score -= 1
         if obv_confirm:
             score += trend_dir * 0.5
-        if extended:
-            score -= trend_dir * 1  # عقوبة على الامتداد المفرط -- احتمال دخول متأخر (شراء القمة)
+        if extended and trend_up:
+            # عقوبة الامتداد الصاعد فقط (شراء القمة)؛ الامتداد الهابط لا يكافئ درجة
+            # الشراء ولا يعاقبها -- كان يضيف نقطة في الاتجاه الهابط بانقلاب الإشارة
+            score -= 1
 
         # طبقة إضافية على وزن RSI فوق rsi_state الأساسي (2026-09-14): rsi_state أعلاه
         # يعطي +1/-1 فقط عند تجاوز 35/65، بدون تمييز داخل النطاق المحايد ولا تعزيز إضافي
@@ -1339,16 +1507,20 @@ def atr_value(ind, period=14):
 
 # تقدير تكلفة العمولة (دخول + خروج) — يُطرح من الربح النظري قبل مقارنته بـMIN_PROFIT_PCT
 # عدّل هذا الرقم لو عمولتك الفعلية مختلفة (مثلاً تستخدم BNB لخصم العمولة أو مستوى VIP معين)
-TRADING_FEE_PCT = float(os.environ.get("TRADING_FEE_PCT", "0.2"))
+TRADING_FEE_PCT = _env_float("TRADING_FEE_PCT", 0.2, 0, 100, max_exclusive=True)
 
 # ---------- محرك اختيار الإشارات التكيفي ----------
 # لا يلغي منطق اكتشاف الإشارات الحالي؛ يضيف طبقة ترتيب تعتمد على نتائج الصفقات
 # المغلقة السابقة لكل نوع إشارة ولكل عامل تشخيصي، مع انكماش إحصائي لتجنب الثقة
 # الزائدة في العينات الصغيرة.
-ADAPTIVE_ENGINE_VERSION = os.environ.get("ADAPTIVE_ENGINE_VERSION", "adaptive_v2")
-ADAPTIVE_MIN_TRADES = int(os.environ.get("ADAPTIVE_MIN_TRADES", "100"))
-ADAPTIVE_PRIOR_TRADES = float(os.environ.get("ADAPTIVE_PRIOR_TRADES", "40"))
-ADAPTIVE_MIN_RANK = float(os.environ.get("ADAPTIVE_MIN_RANK", "0.0"))
+ADAPTIVE_ENGINE_VERSION = (os.environ.get("ADAPTIVE_ENGINE_VERSION") or "adaptive_v2").strip() or "adaptive_v2"
+ADAPTIVE_MIN_TRADES = _env_int("ADAPTIVE_MIN_TRADES", 100, 1, 1000000)
+ADAPTIVE_PRIOR_TRADES = _env_float("ADAPTIVE_PRIOR_TRADES", 40, 0, 1000000, min_exclusive=True)
+ADAPTIVE_MIN_RANK = _env_float("ADAPTIVE_MIN_RANK", 0.0, -100, 100)
+# سقف مساهمة النموذج التكيفي كما يعد شرحه: لا يسيطر عامل واحد ولا مجموع العوامل
+# المترابطة على الترتيب/الرفض. الوحدة نقاط مئوية من نتيجة الصفقة (edge).
+ADAPTIVE_FACTOR_EDGE_CAP = _env_float("ADAPTIVE_FACTOR_EDGE_CAP", 1.0, 0, 100, min_exclusive=True)
+ADAPTIVE_TOTAL_EDGE_CAP = _env_float("ADAPTIVE_TOTAL_EDGE_CAP", 2.0, 0, 100, min_exclusive=True)
 
 # عوامل كل نوع؛ تُستخدم كـ soft evidence وليست شروط استبعاد مطلقة.
 ADAPTIVE_FACTORS = {
@@ -1377,7 +1549,7 @@ def flatten_signal_details(signal_type, details):
 
 # حماية استهلاك حصة Binance بالدقيقة (الحد الفعلي 1200)؛ نتوقف مؤقتًا قبل الوصول له بهامش أمان
 BINANCE_WEIGHT_LIMIT = 1200
-WEIGHT_SAFETY_MARGIN = int(os.environ.get("WEIGHT_SAFETY_MARGIN", "1000"))
+WEIGHT_SAFETY_MARGIN = _env_int("WEIGHT_SAFETY_MARGIN", 1000, 1, 100000)
 
 
 def meets_min_profit(entry, tps, min_pct=MIN_PROFIT_PCT, fee_pct=TRADING_FEE_PCT):
@@ -1387,9 +1559,18 @@ def meets_min_profit(entry, tps, min_pct=MIN_PROFIT_PCT, fee_pct=TRADING_FEE_PCT
     مقارنة بسعر الدخول. يُستخدم لتصفية أي إشارة (رسمية أو مبكرة أو انفجار أو تجريبية)
     قبل اعتبارها مؤهلة للإرسال، بصرف النظر عن مصدرها.
     """
-    if not entry or not tps:
+    try:
+        entry = float(entry)
+        tp1 = float(tps[0]) if tps else None
+        min_pct = float(min_pct)
+        fee_pct = float(fee_pct)
+    except (TypeError, ValueError, IndexError):
         return False
-    tp1_profit_pct = (tps[0] - entry) / entry * 100
+    if (tp1 is None or not math.isfinite(entry) or not math.isfinite(tp1)
+            or not math.isfinite(min_pct) or not math.isfinite(fee_pct)
+            or entry <= 0 or tp1 <= entry or fee_pct < 0):
+        return False
+    tp1_profit_pct = (tp1 - entry) / entry * 100
     net_profit_pct = tp1_profit_pct - fee_pct
     return net_profit_pct >= min_pct
 
@@ -1407,48 +1588,76 @@ def build_trade_plan(entry, sl, resistance=None, target_rr=None, min_rr=None):
     """
     target_rr = TM_PARTIAL_TP_R if target_rr is None else target_rr
     min_rr = MIN_RR if min_rr is None else min_rr
-    risk = entry - sl
-    if entry <= 0 or risk <= 0:
+    try:
+        entry = float(entry)
+        sl = float(sl)
+        target_rr = float(target_rr)
+        min_rr = float(min_rr)
+        resistance = None if resistance is None else float(resistance)
+    except (TypeError, ValueError):
         return [], 0.0
+    # رفض صريح لأي خطة غير منطقية: قيم غير منتهية (NaN/inf تجعل المقارنات خاطئة
+    # فتمر صامتة)، وقف سالب أو صفري أو فوق الدخول، أو نسب عائد غير موجبة
+    if (not all(math.isfinite(v) for v in (entry, sl, target_rr, min_rr))
+            or (resistance is not None and not math.isfinite(resistance))
+            or entry <= 0 or sl <= 0 or sl >= entry
+            or target_rr <= 0 or min_rr <= 0):
+        return [], 0.0
+    risk = entry - sl
     target = entry + risk * target_rr
     if resistance and entry < resistance < target:
         tp1 = resistance
     else:
         tp1 = target
+    if not math.isfinite(tp1) or tp1 <= entry:
+        return [], 0.0
     rr = (tp1 - entry) / risk
-    if rr < min_rr:
-        return [], rr          # رفض: لا مساحة كافية بعد تقليم المقاومة
+    if not math.isfinite(rr) or rr < min_rr:
+        return [], rr if math.isfinite(rr) else 0.0  # رفض: لا مساحة كافية بعد التقليم
     return [tp1], rr
 
 
 def _request_with_retry(url, params=None, timeout=20, retries=3, backoff=1.5):
     """
-    طلب HTTP مع إعادة محاولة تلقائية عند فشل الشبكة أو ضغط مؤقت من Binance (429/5xx).
-    يقرأ أيضًا header الوزن المستهلك (X-MBX-USED-WEIGHT-1M) بعد كل رد ناجح، ويتوقف
-    مؤقتًا قبل الاستمرار لو اقترب من حد Binance — بدل انتظار الرفض الفعلي (429) والتعامل
-    معه كخطأ لاحقًا.
+    طلب HTTP مع إعادة محاولة عند فشل الشبكة أو ضغط مؤقت (429/5xx) فقط.
+    الأخطاء الدائمة (4xx عدا 429) تُرفع فورًا بلا إعادة، ويُحترم Retry-After
+    عند تجاوز الحد بسقف 60 ثانية، ولا انتظار بعد المحاولة الأخيرة. وزن
+    Binance القريب من الحد يوقفنا مؤقتًا بعد رد ناجح فقط، لا بعد خطأ نهائي.
     """
     last_err = None
-    for attempt in range(retries):
+    for attempt in range(max(1, retries)):
         try:
             r = requests.get(url, params=params, timeout=timeout)
-
-            used_weight = int(r.headers.get("X-MBX-USED-WEIGHT-1M", 0))
+            if r.status_code == 429 or r.status_code >= 500:
+                err = requests.exceptions.HTTPError(f"status {r.status_code}", response=r)
+                if attempt >= retries - 1:
+                    raise err
+                wait = backoff * (attempt + 1)
+                if r.status_code == 429:
+                    try:
+                        wait = min(60.0, max(wait, float(r.headers.get("Retry-After", wait))))
+                    except (TypeError, ValueError):
+                        pass
+                time.sleep(wait)
+                last_err = err
+                continue
+            r.raise_for_status()  # 4xx دائم: يرفع فورًا دون إعادة محاولة
+            try:
+                used_weight = int(r.headers.get("X-MBX-USED-WEIGHT-1M", 0))
+            except (TypeError, ValueError):
+                used_weight = 0
             if used_weight >= WEIGHT_SAFETY_MARGIN:
                 wait = 60
                 print(f"⚠️ اقتراب من حد Binance (وزن {used_weight}/{BINANCE_WEIGHT_LIMIT}) — انتظار {wait}ث")
                 time.sleep(wait)
-
-            if r.status_code == 429 or r.status_code >= 500:
-                raise requests.exceptions.HTTPError(f"status {r.status_code}")
-            r.raise_for_status()
             return r
+        except requests.exceptions.HTTPError:
+            raise
         except Exception as e:
             last_err = e
             if attempt < retries - 1:
-                time.sleep(backoff * (attempt + 1))  # انتظار متزايد بين المحاولات
+                time.sleep(backoff * (attempt + 1))
     raise last_err
-
 
 def fetch_ticker24h():
     r = _request_with_retry(f"{BASE_URL}/ticker/24hr")
@@ -1489,24 +1698,54 @@ def drop_unclosed_candle(klines):
 
 # كاش شموع مشترك خلال التشغيلة الواحدة (يُستخدم لشموع الفريم الأعلى HTF) — يمنع تكرار نفس الطلب
 _KLINES_CACHE = {}
+_KLINES_CACHE_LOCK = threading.Lock()
+_KLINES_KEY_LOCKS = {}
+
+
+def _interval_ms(interval):
+    try:
+        value, unit = int(interval[:-1]), interval[-1]
+    except (TypeError, ValueError, IndexError):
+        return None
+    return value * {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}.get(unit, 0) or None
 
 
 def fetch_klines_cached(symbol, interval, limit):
+    """شموع مغلقة فقط من ذاكرة التشغيلة، بقفل لكل مفتاح يمنع ازدواج الطلب
+    نفسه من خيوط متوازية. تنتهي الصلاحية عند إغلاق شمعة جديدة بعد آخر مخزنة."""
     key = (symbol, interval, limit)
-    hit = _KLINES_CACHE.get(key)
-    if hit is not None:
-        return hit
-    data = fetch_klines(symbol, interval, limit)
-    _KLINES_CACHE[key] = data
-    return data
+    with _KLINES_CACHE_LOCK:
+        key_lock = _KLINES_KEY_LOCKS.setdefault(key, threading.Lock())
+    with key_lock:
+        hit = _KLINES_CACHE.get(key)
+        if hit is not None:
+            step = _interval_ms(interval)
+            try:
+                last_close = float(hit[-1][6]) if hit else None
+            except (TypeError, ValueError, IndexError):
+                last_close = None
+            if step is None or last_close is None or time.time() * 1000 < last_close + step:
+                return hit
+        data = fetch_klines(symbol, interval, limit)
+        closed = drop_unclosed_candle(data)
+        _KLINES_CACHE[key] = list(closed)
+        return _KLINES_CACHE[key]
 
 
 
 # ---------------- تحليل عملة واحدة ----------------
 
+
+def _squeeze_bonus(squeeze, accumulation):
+    """مكافأة الانضغاط في الدرجة الرسمية: +1.5 عند الانضغاط المفلتر بالاتجاه،
+    ولا تنقص أبدًا عند اجتماع التراكم الصامت معه (تأكيد إضافي لا عقوبة)."""
+    return 1.5 if squeeze else 0.0
+
 def analyze_symbol(t, interval, error_list=None):
-    symbol = t["symbol"]
+    symbol = t.get("symbol") if isinstance(t, dict) else None
     try:
+        if not isinstance(symbol, str) or not symbol:
+            raise ValueError("رمز عملة غير صالح في بيانات المسح")
         klines = fetch_klines(symbol, interval, SCAN_LIMIT)
         klines = drop_unclosed_candle(klines)
         if len(klines) < 60:
@@ -1522,43 +1761,11 @@ def analyze_symbol(t, interval, error_list=None):
         persistent = bool(prev_r) and (prev_r["score"] > 0) == (r["score"] > 0) and abs(prev_r["score"]) >= 0.5
 
         final_score = r["score"]
+        # توافق الفريم الأعلى يُفحص لاحقًا بعد معرفة هل توجد إشارة شراء محتملة أصلًا
+        # (رسمية/مبكرة/انفجار/تجريبية)، فلا نهدر طلبات شبكة على عملات بلا مرشح،
+        # ولا يمر مرشح شرائي دون فحص لمجرد صغر درجته الرسمية
         htf_checked, htf_aligned = False, None
-        if abs(r["score"]) >= 0.5:
-            htf = HTF_MAP.get(interval)
-            if htf:
-                try:
-                    # تأكيد أقوى من مجرد EMA7>EMA14: نتحقق من هيكل EMA20/EMA50 + ميل EMA50
-                    # + موقع السعر منها + ADX>عتبة (اتجاه فعلي قوي وليس تقاطعًا سطحيًا)
-                    htf_klines = fetch_klines_cached(symbol, htf, 100)
-                    htf_klines = drop_unclosed_candle(htf_klines)
-                    htf_closes = [float(k[4]) for k in htf_klines]
-                    htf_highs = [float(k[2]) for k in htf_klines]
-                    htf_lows = [float(k[3]) for k in htf_klines]
-                    if len(htf_closes) >= 56:
-                        htf_ema20 = ema(htf_closes, 20)
-                        htf_ema50 = ema(htf_closes, 50)
-                        htf_adx_vals = adx(htf_highs, htf_lows, htf_closes)
-                        htf_adx_last = htf_adx_vals[-1]
-                        htf_adx_ok = htf_adx_last is not None and htf_adx_last > ADX_THRESHOLD
-                        htf_ema50_rising = htf_ema50[-1] > htf_ema50[-6]
-                        htf_bullish_strict = (
-                            htf_ema20[-1] > htf_ema50[-1]
-                            and htf_ema50_rising
-                            and htf_closes[-1] > htf_ema50[-1]
-                            and htf_adx_ok
-                        )
-                        htf_bearish_strict = (
-                            htf_ema20[-1] < htf_ema50[-1]
-                            and not htf_ema50_rising
-                            and htf_closes[-1] < htf_ema50[-1]
-                            and htf_adx_ok
-                        )
-                        trend_dir = 1 if r["trend_up"] else -1
-                        htf_aligned = htf_bullish_strict if r["trend_up"] else htf_bearish_strict
-                        final_score += (trend_dir * 0.5) if htf_aligned else (-trend_dir * 0.5)
-                        htf_checked = True
-                except Exception:
-                    pass
+        htf_bullish, htf_bearish, htf_error = None, None, None
 
         # إشارات مبكرة (انضغاط تقلب / تراكم صامت) — مستقلة عن الدرجة الرسمية، تُحسب دائمًا
         # للعرض، وتُستخدم لاحقًا فقط لعملات لم تصل بعد لإشارة شراء كاملة
@@ -1574,14 +1781,6 @@ def analyze_symbol(t, interval, error_list=None):
             squeeze = False
         accumulation = silent_accumulation(ind["closes"], ind["vols"], ind["obv"])
 
-        # بونص Squeeze في درجة الإشارة الرسمية (يستخدم squeeze المفلتر بالاتجاه أعلاه).
-        # score_before_squeeze_bonus = الدرجة قبل البونص (حقل early_gate_score، للتوافق).
-        score_before_squeeze_bonus = final_score
-        if squeeze and not accumulation:
-            final_score += 1.5
-        elif squeeze and accumulation:
-            final_score += 0.5
-
         # الإشارة المبكرة — تنسيق الخطة مع باقي الأنواع (نظام موحد):
         # نفس شروط الاكتشاف بالضبط (squeeze / accumulation / divergence / momentum وثقة
         # العدد المتحقق)، لكن خطة السعر صارت عبر build_trade_plan: SL = 2.0×ATR (الأوسع
@@ -1592,8 +1791,11 @@ def analyze_symbol(t, interval, error_list=None):
         early_rr = None
         early_confidence = None
         momentum = momentum_strength(ind["macd"], ind["signal"], ind["rsi"], last)
-        if squeeze_raw or accumulation:
-            conditions_met = sum([squeeze_raw, accumulation, r["divergence"], momentum])
+        # الانضغاط وحده بلا اتجاه: لا يبني خطة شراء إلا بنسخته المفلترة بالاتجاه
+        # (اتجاه سريع صاعد + MACD صاعد). التراكم الصامت اتجاهه شرائي بتعريفه
+        # (ضغط شراء OBV مع سعر ثابت) فيبقى محفزًا مستقلًا كما كان
+        if squeeze or accumulation:
+            conditions_met = sum([squeeze, accumulation, r["divergence"], momentum])
             if conditions_met >= 1:
                 if conditions_met >= 3:
                     early_confidence = "مؤكدة قوية"
@@ -1650,6 +1852,72 @@ def analyze_symbol(t, interval, error_list=None):
             experimental_tps, experimental_rr = build_trade_plan(experimental_entry, experimental_sl, nearest_cap)
             experimental_context["tp1_capped"] = bool(nearest_cap and nearest_cap < experimental_entry + (experimental_entry - experimental_sl) * TM_PARTIAL_TP_R)
 
+        # تأكيد الفريم الأعلى لكل مرشح شراء محتمل، بصرف النظر عن الدرجة الرسمية.
+        # htf_aligned معناه من الآن توافق شرائي صارم في الفريم الأعلى (كل إشاراتنا
+        # شراء)، لا توافق مع اتجاه محلي قد يكون هابطًا. والفشل أو نقص الشموع ليس
+        # قبولًا صامتًا: عقوبة صريحة على الدرجة الرسمية، ورفض في أهلية الأنواع
+        # التي تشترط الفحص (انظر main)
+        potential_long = (
+            squeeze_raw or accumulation
+            or breakout_entry is not None or experimental_entry is not None
+            or final_score >= -0.5
+        )
+        if potential_long:
+            htf = HTF_MAP.get(interval)
+            if not htf:
+                htf_error = "no_htf_mapping"
+                final_score -= 0.5
+            else:
+                try:
+                    # تأكيد أقوى من مجرد EMA7>EMA14: هيكل EMA20/EMA50 + ميل EMA50
+                    # + موقع السعر منها + ADX>عتبة (اتجاه فعلي قوي لا تقاطع سطحي)
+                    htf_klines = fetch_klines_cached(symbol, htf, 100)
+                    htf_klines = drop_unclosed_candle(htf_klines)
+                    htf_closes = [float(k[4]) for k in htf_klines]
+                    htf_highs = [float(k[2]) for k in htf_klines]
+                    htf_lows = [float(k[3]) for k in htf_klines]
+                    if len(htf_closes) < 56 or not all(
+                            math.isfinite(v) for v in htf_closes + htf_highs + htf_lows):
+                        htf_error = "insufficient_htf_candles"
+                        final_score -= 0.5
+                    else:
+                        htf_ema20 = ema(htf_closes, 20)
+                        htf_ema50 = ema(htf_closes, 50)
+                        htf_adx_vals = adx(htf_highs, htf_lows, htf_closes)
+                        htf_adx_last = htf_adx_vals[-1]
+                        htf_adx_ok = htf_adx_last is not None and htf_adx_last > ADX_THRESHOLD
+                        htf_ema50_rising = htf_ema50[-1] > htf_ema50[-6]
+                        htf_bullish = (
+                            htf_ema20[-1] > htf_ema50[-1]
+                            and htf_ema50_rising
+                            and htf_closes[-1] > htf_ema50[-1]
+                            and htf_adx_ok
+                        )
+                        htf_bearish = (
+                            htf_ema20[-1] < htf_ema50[-1]
+                            and not htf_ema50_rising
+                            and htf_closes[-1] < htf_ema50[-1]
+                            and htf_adx_ok
+                        )
+                        htf_aligned = htf_bullish
+                        # تعديل الدرجة الرسمية يبقى كما كان: مكافأة/عقوبة حسب توافق
+                        # الفريم الأعلى مع الاتجاه المحلي، بمتغير مستقل عن htf_aligned
+                        trend_dir = 1 if r["trend_up"] else -1
+                        trend_aligned = htf_bullish if r["trend_up"] else htf_bearish
+                        final_score += (trend_dir * 0.5) if trend_aligned else (-trend_dir * 0.5)
+                        htf_checked = True
+                except Exception as e:
+                    htf_error = type(e).__name__
+                    final_score -= 0.5
+                    print(f"[فريم أعلى] {symbol}: تعذّر الفحص ({_safe_error(e)}) — عقوبة درجة ورفض أهلية")
+
+        # بونص Squeeze في درجة الإشارة الرسمية (يستخدم squeeze المفلتر بالاتجاه أعلاه).
+        # score_before_squeeze_bonus = الدرجة قبل البونص (حقل early_gate_score، للتوافق).
+        score_before_squeeze_bonus = final_score
+        # مكافأة الانضغاط رتيبة بقرار محسوم: اجتماع التراكم الصامت مع الانضغاط
+        # تأكيد إضافي، فلا ينقص المكافأة أبدًا (+1.5 في الحالتين).
+        final_score += _squeeze_bonus(squeeze, accumulation)
+
         # خطة دخول (شراء فقط — السوق الفوري لا يدعم فتح صفقة بيع مكشوفة):
         # وقف الخسارة من التقلب الفعلي (ATR) للعملة + الخطة الموحدة TP1 = 1.5R مقصوصة.
         entry = sl = None
@@ -1678,6 +1946,9 @@ def analyze_symbol(t, interval, error_list=None):
             "persistent": persistent,
             "htf_checked": htf_checked,
             "htf_aligned": htf_aligned,
+            "htf_bullish": htf_bullish,
+            "htf_bearish": htf_bearish,
+            "htf_error": htf_error,
             "ranging": r["ranging"],
             "di_confirm": r["di_confirm"],
             "momentum_agree": r["momentum_agree"],
@@ -1712,9 +1983,9 @@ def analyze_symbol(t, interval, error_list=None):
             "breakout_rr": breakout_rr,
         }
     except Exception as e:
-        print(f"[تخطي] {symbol}: {e}")
+        print(f"[تخطي] {symbol}: {_safe_error(e)}")
         if error_list is not None:
-            error_list.append(symbol)
+            error_list.append(symbol if isinstance(symbol, str) and symbol else "<رمز غير صالح>")
         return None
 
 
@@ -1724,15 +1995,22 @@ def run_scan(tickers=None):
     if tickers is None:
         tickers = fetch_ticker24h()
 
-    liquid = [
-        t for t in tickers
-        if t["symbol"].endswith("USDT")
-        and not t["symbol"].endswith(EXCLUDE_SUFFIX)
-        and t["symbol"] not in EXCLUDE_SYMS
-        and float(t["quoteVolume"]) >= LIQUIDITY_FLOOR
-    ]
-    # ترتيب مركّب: يجمع بين رتبة السيولة الحالية ورتبة قوة الحركة، بدل الاعتماد على الحركة وحدها
-    # (عملة عالية السيولة لكن حركتها المئوية بسيطة قد تكون أهم من عملة صغيرة تحركت كثيرًا نسبيًا)
+    # عنصر بيانات ناقص أو فاسد واحد يُتخطى ويُسجَّل، ولا يفقد نتائج كل الرموز
+    liquid = []
+    for t in tickers or []:
+        try:
+            symbol = t["symbol"]
+            if not isinstance(symbol, str):
+                continue
+            quote_volume = float(t["quoteVolume"])
+            price_change = float(t["priceChangePercent"])
+            if not (math.isfinite(quote_volume) and math.isfinite(price_change)):
+                continue
+            if (symbol.endswith("USDT") and not symbol.endswith(EXCLUDE_SUFFIX)
+                    and symbol not in EXCLUDE_SYMS and quote_volume >= LIQUIDITY_FLOOR):
+                liquid.append(t)
+        except Exception:
+            continue
     by_volume = sorted(liquid, key=lambda t: float(t["quoteVolume"]), reverse=True)
     by_momentum = sorted(liquid, key=lambda t: abs(float(t["priceChangePercent"])), reverse=True)
     volume_rank = {t["symbol"]: i for i, t in enumerate(by_volume)}
@@ -1745,14 +2023,19 @@ def run_scan(tickers=None):
     results = []
     errors = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(analyze_symbol, t, INTERVAL, errors) for t in shortlist]
-        for f in concurrent.futures.as_completed(futures):
-            r = f.result()
+        future_symbols = {pool.submit(analyze_symbol, t, INTERVAL, errors): t.get("symbol")
+                          for t in shortlist}
+        for f in concurrent.futures.as_completed(future_symbols):
+            try:
+                r = f.result()
+            except Exception as e:
+                sym = future_symbols[f] or "<رمز غير صالح>"
+                print(f"[تخطي] {sym}: {_safe_error(e)}")
+                errors.append(sym)
+                continue
             if r:
                 results.append(r)
 
-    # نسبة فشل مرتفعة بتحليل الرموز (وليس مجرد "لا إشارة") تلمّح لمشكلة حقيقية
-    # (Rate limit من Binance، تغيّر بصيغة البيانات، انقطاع شبكي جزئي...) وليس مجرد سوق هادئ
     if shortlist and len(errors) / len(shortlist) >= 0.3:
         send_admin_alert(
             f"نسبة أخطاء تحليل مرتفعة: {len(errors)} من {len(shortlist)} عملة فشل تحليلها "
@@ -1765,42 +2048,120 @@ def run_scan(tickers=None):
 
 # ---------------- تيليجرام ----------------
 
-def send_telegram(text, retries=2, reply_to=None):
-    """يرسل رسالة تيليجرام جديدة، ويرجع message_id الخاص فيها (أو None عند الفشل) —
-    يُستخدم لاحقًا لتعديل نفس الرسالة (شطبها + إضافة النتيجة) عند إغلاق الصفقة.
-    يعيد المحاولة مرة إضافية عند فشل شبكي/مؤقت قبل الاستسلام، لتقليل احتمال ضياع
-    إشعار مهم (دخول/TP/SL) بسبب عطل عابر بشبكة تيليجرام."""
+# قائمة تنبيهات مؤجلة أثناء دورة main(): تُجمع تنبيهات الصفقات والإشارات هنا ولا
+# تُرسل إلا بعد نجاح حفظ الحالة، حتى لا تتكرر في الدورة التالية عند فشل الحفظ.
+# None يعني الإرسال الفوري المعتاد (خارج main أو في الاختبارات المباشرة).
+_DEFERRED_TELEGRAM_ALERTS = None
+# نتيجة آخر حفظ كامل للحالة، يضبطها save_all_state ليقرر main إرسال القائمة أو حذفها.
+_LAST_SAVE_SUCCEEDED = None
+
+
+def _begin_deferred_telegram_alerts():
+    """يبدأ تجميع تنبيهات تغيير الحالة بدل إرسالها فورًا."""
+    global _DEFERRED_TELEGRAM_ALERTS
+    # قائمة جديدة دائمًا: بقايا دورة سابقة توقفت قبل الحفظ لا تُرسل أبدًا.
+    _DEFERRED_TELEGRAM_ALERTS = []
+    return _DEFERRED_TELEGRAM_ALERTS
+
+
+def _discard_deferred_telegram_alerts():
+    """يحذف التنبيهات المؤجلة دون إرسال (عند فشل الحفظ) ويرجع عددها."""
+    global _DEFERRED_TELEGRAM_ALERTS
+    count = len(_DEFERRED_TELEGRAM_ALERTS or [])
+    _DEFERRED_TELEGRAM_ALERTS = None
+    return count
+
+
+def _flush_deferred_telegram_alerts():
+    """يرسل التنبيهات المؤجلة بترتيب حدوثها، بعد نجاح حفظ الحالة فقط."""
+    global _DEFERRED_TELEGRAM_ALERTS
+    queue = _DEFERRED_TELEGRAM_ALERTS or []
+    _DEFERRED_TELEGRAM_ALERTS = None
+    for entry in queue:
+        if entry["kind"] == "edit":
+            _edit_telegram_strike_now(
+                entry["message_id"], entry["original_text"], entry["result_text"])
+        else:
+            message_id = _send_telegram_now(
+                entry["text"], retries=entry["retries"], reply_to=entry["reply_to"])
+            if entry.get("on_sent") is not None:
+                entry["on_sent"](message_id)
+            if entry.get("pause_after"):
+                time.sleep(1)  # تجنب تجاوز حد تيليجرام لعدد الرسائل بالثانية
+    return len(queue)
+
+
+def _send_telegram_now(text, retries=2, reply_to=None):
+    """الإرسال الفعلي الفوري. يرجع message_id أو None عند الفشل.
+
+    نجاح HTTP يعني أن تيليجرام قبل الرسالة؛ فشل تحليل الرد بعد ذلك لا يعيد
+    الإرسال أبدًا حتى لا تتكرر الرسالة، ونكتفي بفقدان معرفها.
+    """
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("⚠️ TELEGRAM_TOKEN أو TELEGRAM_CHAT_ID غير موجودين — تخطي الإرسال.")
         return None
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    safe_text = _redact_secrets(text)
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text[:4000]}
+            payload = {"chat_id": TELEGRAM_CHAT_ID, "text": safe_text[:4000]}
             if reply_to:
                 payload["reply_to_message_id"] = reply_to
                 payload["allow_sending_without_reply"] = True
             resp = requests.post(url, data=payload, timeout=15)
             if resp.ok:
-                return resp.json().get("result", {}).get("message_id")
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                try:
+                    data = resp.json()
+                except Exception as e:
+                    print(f"⚠️ قُبلت رسالة تيليجرام لكن تعذّر تحليل الرد ({_safe_error(e)}) "
+                          f"— لن تُعاد الرسالة حتى لا تتكرر.")
+                    return None
+                if not isinstance(data, dict):
+                    print("⚠️ قُبلت رسالة تيليجرام لكن ردها غير متوقع الصيغة "
+                          "— لن تُعاد الرسالة حتى لا تتكرر.")
+                    return None
+                return (data.get("result") or {}).get("message_id")
+            last_err = f"HTTP {resp.status_code}: {_redact_secrets(resp.text)[:200]}"
             print(f"فشل إرسال تيليجرام (محاولة {attempt}):", last_err)
+            # أخطاء 4xx الدائمة (عدا حد المعدل) لن تنجح بإعادة المحاولة نفسها.
+            if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                break
         except Exception as e:
-            last_err = str(e)
+            last_err = _safe_error(e)
             print(f"خطأ إرسال تيليجرام (محاولة {attempt}):", last_err)
         if attempt < retries:
             time.sleep(2)
-    print(f"❌ فشل إرسال تيليجرام نهائيًا بعد {retries} محاولة/محاولات: {last_err}")
+    print(f"❌ فشل إرسال تيليجرام نهائيًا: {last_err}")
     return None
 
 
+def send_telegram(text, retries=2, reply_to=None, _on_sent=None, _pause_after=False):
+    """يرسل رسالة تيليجرام، أو يؤجلها أثناء دورة main حتى ينجح حفظ الحالة.
+
+    عند التأجيل يرجع None فورًا؛ ومعرف الرسالة يصل لاحقًا عبر _on_sent عند
+    الإرسال الفعلي بعد الحفظ. خارج التأجيل السلوك كما كان تمامًا.
+    """
+    if _DEFERRED_TELEGRAM_ALERTS is not None:
+        _DEFERRED_TELEGRAM_ALERTS.append({
+            "kind": "send", "text": _redact_secrets(text), "retries": retries,
+            "reply_to": reply_to, "on_sent": _on_sent, "pause_after": _pause_after,
+        })
+        return None
+    message_id = _send_telegram_now(text, retries=retries, reply_to=reply_to)
+    if _on_sent is not None:
+        _on_sent(message_id)
+    return message_id
+
+
 def send_admin_alert(text):
-    """تنبيه نظام/عطل — مستقل عن منطق كتم إشارات الشرط الواحد، يُستخدم فقط للإبلاغ
-    عن أعطال فعلية بالتشغيل (Gist، تحليل، انهيار غير متوقع...) بدل الاكتفاء بطباعتها
-    في لوق GitHub Actions الذي لا يُتابعه أحد يوميًا."""
-    print(f"🚨 ADMIN ALERT: {text}")
-    send_telegram(f"🚨 تنبيه نظام (Scanner)\n\n{text}")
+    """تنبيه نظام/عطل فوري دائمًا، لأنه يبلّغ عن عطل لا عن تغيير حالة محفوظ.
+
+    النص يُنقّى من الأسرار قبل طباعته وإرساله، فقد يحمل رسالة استثناء خامًا.
+    """
+    safe_text = _redact_secrets(text)
+    print(f"🚨 ADMIN ALERT: {safe_text}")
+    _send_telegram_now(f"🚨 تنبيه نظام (Scanner)\n\n{safe_text}")
 
 
 def _escape_html(text):
@@ -1808,19 +2169,37 @@ def _escape_html(text):
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def edit_telegram_strike(message_id, original_text, result_text):
-    """
-    يعدّل رسالة تيليجرام الأصلية (الإشارة) بعد إغلاق الصفقة: يشطب نصها الأصلي (Strikethrough)
-    ويضيف نتيجة الإغلاق تحته بنفس الرسالة — بالإضافة إلى رسالة النتيجة الجديدة المنفصلة،
-    وليس بديلاً عنها.
-    """
+def _truncate_escaped(text, budget):
+    """أطول بداية من النص لا يتجاوز طولها بعد هروب HTML الميزانية المعطاة."""
+    if budget <= 0:
+        return ""
+    escaped = _escape_html(text)
+    if len(escaped) <= budget:
+        return escaped
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(_escape_html(text[:mid])) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return _escape_html(text[:lo])
+
+
+def _edit_telegram_strike_now(message_id, original_text, result_text):
+    """التعديل الفعلي الفوري لرسالة الإشارة الأصلية (شطب + نتيجة)."""
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID or not message_id:
         return
-    # قص النص الأصلي لو طال: تيليجرام يرفض editMessageText فوق 4096 حرفًا وكان
-    # الفشل يمر بصمت (النتيجة الجديدة لا تُشطب على الرسالة الأصلية أبدًا)
-    if len(original_text) > 3400:
-        original_text = original_text[:3400] + "…"
-    new_text = f"<s>{_escape_html(original_text)}</s>\n\n{_escape_html(result_text)}"
+    original_text = _redact_secrets(original_text or "")
+    result_text = _redact_secrets(result_text or "")
+    # القص بعد الهروب لا قبله: الهروب يوسّع النص، وحد تيليجرام 4096 حرفًا
+    # للنص النهائي كاملًا بما فيه الوسوم ونتيجة الإغلاق.
+    escaped_result = _truncate_escaped(result_text, 1000)
+    overhead = len("<s></s>\n\n") + len(escaped_result) + len("…")
+    escaped_original = _truncate_escaped(original_text, 4096 - overhead)
+    if len(_escape_html(original_text)) > len(escaped_original):
+        escaped_original += "…"
+    new_text = f"<s>{escaped_original}</s>\n\n{escaped_result}"
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText"
     try:
         resp = requests.post(url, data={
@@ -1830,9 +2209,26 @@ def edit_telegram_strike(message_id, original_text, result_text):
             "parse_mode": "HTML",
         }, timeout=15)
         if not resp.ok:
-            print("فشل تعديل رسالة تيليجرام:", resp.text)
+            print("فشل تعديل رسالة تيليجرام:",
+                  f"HTTP {resp.status_code}: {_redact_secrets(resp.text)[:200]}")
     except Exception as e:
-        print("خطأ تعديل رسالة تيليجرام:", e)
+        print("خطأ تعديل رسالة تيليجرام:", _safe_error(e))
+
+
+def edit_telegram_strike(message_id, original_text, result_text):
+    """
+    يعدّل رسالة تيليجرام الأصلية (الإشارة) بعد إغلاق الصفقة: يشطب نصها الأصلي
+    ويضيف نتيجة الإغلاق تحته بنفس الرسالة، بالإضافة إلى رسالة النتيجة المنفصلة.
+    أثناء دورة main يُؤجَّل مع بقية تنبيهات تغيير الحالة حتى ينجح الحفظ.
+    """
+    if _DEFERRED_TELEGRAM_ALERTS is not None:
+        if message_id:
+            _DEFERRED_TELEGRAM_ALERTS.append({
+                "kind": "edit", "message_id": message_id,
+                "original_text": original_text, "result_text": result_text,
+            })
+        return
+    _edit_telegram_strike_now(message_id, original_text, result_text)
 
 
 def format_tp_line(pos):
@@ -2006,10 +2402,11 @@ STATS_GIST_FILE = "stats.json"                # إحصائيات أداء محس
 ACTIVE_HISTORY_SIZE = 150                     # عدد الصفقات المحفوظة في السجل النشط قبل ترحيل الأقدم للأرشيف
 ARCHIVE_PREFIX = "closed_trades_archive_"     # بادئة ملفات الأرشيف المرقّمة داخل كل Gist أرشيف
 ARCHIVE_CHUNK_SIZE = 150                      # حد أقصى للصفقات في كل ملف أرشيف (يبقيه دائمًا تحت حد GitHub ~1MB بأمان)
+ARCHIVE_MAX_TRADES_PER_RUN = _env_int("ARCHIVE_MAX_TRADES_PER_RUN", 1500, 1, 100000)  # حد ترحيل كل دورة؛ الباقي يبقى بالسجل النشط للدورة التالية
 ARCHIVE_CHAIN_FILE = "archive_gists_chain.json"   # بالـGist الرئيسي: قائمة بمعرّفات كل Gists الأرشيف عبر الوقت (الأخير = النشط للكتابة)
 MAX_ARCHIVE_FILES_BEFORE_ROTATE = 280         # هامش أمان قبل حد GitHub الفعلي (300 ملف/Gist) — عنده نفتح Gist أرشيف جديد
 ARCHIVE_INDEX_FILE = "archive_index.json"     # فهرس صغير بالGist النشط: أي Gist يغطي أي نطاق تاريخ (لتسريع قراءة الإحصائيات لاحقًا)
-DOM_SHIFT_THRESHOLD = float(os.environ.get("DOM_SHIFT_THRESHOLD", "0.3"))  # نقطة مئوية خلال دورة تشغيل واحدة
+DOM_SHIFT_THRESHOLD = _env_float("DOM_SHIFT_THRESHOLD", 0.3, 0, 100)  # نقطة مئوية خلال دورة تشغيل واحدة
 
 
 def _gist_headers():
@@ -2036,44 +2433,39 @@ def _gist_get_all_files():
     try:
         r = requests.get(f"https://api.github.com/gists/{GIST_ID}", headers=_gist_headers(), timeout=15)
         r.raise_for_status()
-        return r.json().get("files", {})
+        files = r.json().get("files", {})
+        if not isinstance(files, dict):
+            raise GistFetchError("رد Gist بلا قاموس ملفات صالح")
+        return files
     except Exception as e:
-        raise GistFetchError(f"تعذّر قراءة ملفات Gist: {e}") from e
+        raise GistFetchError(f"تعذّر قراءة ملفات Gist: {_safe_error(e)}") from e
 
-
-def _gist_get_file(filename, gist_files):
-    """يقرأ محتوى ملف واحد من قاموس ملفات مُجلب مسبقًا (بدون أي طلب شبكة جديد).
-    يرجع None لو الملف غير موجود فعليًا ضمن الملفات المجلوبة بنجاح."""
-    if filename not in gist_files:
-        return None
-    return gist_files[filename]["content"]
 
 
 class GistContentError(Exception):
-    """يُرفع لما يتعذّر قراءة محتوى ملف JSON من Gist قراءة كاملة وسليمة.
+    """يُرفع لما يتعذّر قراءة محتوى ملف من Gist قراءة كاملة وسليمة.
     مقصود: بدل اعتبار الملف فارغًا بصمت (وكتابة فوقه = فقدان صفقات)، نوقف العملية."""
     pass
 
 
-def _gist_read_json_list(entry, name=""):
-    """يقرأ ملف JSON (قائمة) من بيانات ملف Gist بشكل آمن.
-    GitHub قد يرجع محتوى الملف مقتطعًا أو فارغًا بالـAPI، فلو ظهر ذلك (أو فشل التحليل)
-    نعيد القراءة من raw_url (المحتوى الكامل). لو فشلت القراءة السليمة نرفع
-    GistContentError ولا نرجع قائمة فارغة أبدًا."""
-    def _parse(text):
-        data = json.loads(text or "[]")
-        if not isinstance(data, list):
-            raise ValueError("المحتوى ليس قائمة")
-        return data
+def _gist_read_file_text(entry, name=""):
+    """المسار الموحّد الوحيد لقراءة محتوى ملف Gist كاملًا.
 
+    GitHub قد يرجع المحتوى مقتطعًا (truncated) أو فارغًا رغم أن حجمه موجب؛
+    عندها (أو عند غياب المحتوى أو نقصه عن الحجم المعلن) نجلب المحتوى الكامل
+    من raw_url. أي تعذّر للقراءة الكاملة يرفع GistContentError صريحًا، ولا
+    نرجع محتوى جزئيًا أو فارغًا أبدًا كي لا يُكتب فوق الحالة الحقيقية."""
+    if not isinstance(entry, dict):
+        raise GistContentError(f"{name}: بيانات الملف غير صالحة")
     content = entry.get("content")
     size = entry.get("size") or 0
-    if not entry.get("truncated") and (content or size <= 2):
-        try:
-            return _parse(content)
-        except Exception:
-            pass  # نجرّب raw_url
-
+    if not isinstance(size, (int, float)) or size < 0:
+        size = 0
+    if not entry.get("truncated") and isinstance(content, str):
+        if size == 0 or len(content.encode("utf-8")) >= size:
+            return content
+    if not entry.get("truncated") and content is None and size == 0:
+        return ""
     raw_url = entry.get("raw_url")
     if not raw_url:
         raise GistContentError(f"{name}: المحتوى مقتطع/غير صالح ولا يوجد raw_url")
@@ -2081,9 +2473,45 @@ def _gist_read_json_list(entry, name=""):
         r = requests.get(raw_url, headers=_gist_headers(), timeout=30)
         r.raise_for_status()
         r.encoding = "utf-8"
-        return _parse(r.text)
+        text = r.text
     except Exception as e:
-        raise GistContentError(f"{name}: فشلت القراءة الكاملة من raw_url: {e}") from e
+        raise GistContentError(f"{name}: فشلت القراءة الكاملة من raw_url: {_safe_error(e)}") from e
+    if size and len(text.encode("utf-8")) < size:
+        raise GistContentError(f"{name}: المحتوى المجلوب من raw_url أقصر من الحجم المعلن")
+    return text
+
+
+def _gist_get_file(filename, gist_files):
+    """يقرأ محتوى ملف واحد كاملًا من قاموس ملفات مُجلب مسبقًا.
+    يرجع None لو الملف غير موجود فعليًا ضمن الملفات المجلوبة بنجاح،
+    ويرفع GistContentError لو موجودًا لكن محتواه مقتطع وتعذّرت قراءته كاملًا
+    (بدل إرجاع المحتوى الجزئي كما كان)."""
+    if filename not in gist_files:
+        return None
+    return _gist_read_file_text(gist_files[filename], filename)
+
+
+def _gist_read_json(entry, name=""):
+    """يقرأ ملف JSON كاملًا (مع معالجة الاقتطاع) ويحلّله، أو يرفع GistContentError."""
+    text = _gist_read_file_text(entry, name)
+    if not text.strip():
+        raise GistContentError(f"{name}: الملف موجود لكنه فارغ — لن يُعامل كأنه غير موجود")
+    try:
+        return json.loads(text)
+    except Exception as e:
+        raise GistContentError(f"{name}: محتوى JSON تالف: {_safe_error(e)}") from e
+
+
+def _gist_read_json_list(entry, name=""):
+    """يقرأ ملف JSON قائمةً من الصفقات/السجلات بشكل آمن وموحّد.
+    المحتوى المقتطع يُجلب كاملًا من raw_url، والفارغ أو التالف أو غير القائمة
+    أو قائمة عناصرها ليست قواميس يرفع GistContentError ولا يرجع قائمة فارغة."""
+    data = _gist_read_json(entry, name)
+    if not isinstance(data, list):
+        raise GistContentError(f"{name}: المحتوى ليس قائمة")
+    if any(not isinstance(item, dict) for item in data):
+        raise GistContentError(f"{name}: عناصر القائمة ليست صفقات/سجلات صالحة")
+    return data
 
 
 def _gist_get_all_files_for(gist_id):
@@ -2094,36 +2522,47 @@ def _gist_get_all_files_for(gist_id):
     try:
         r = requests.get(f"https://api.github.com/gists/{gist_id}", headers=_gist_headers(), timeout=15)
         r.raise_for_status()
-        return r.json().get("files", {})
+        files = r.json().get("files", {})
+        if not isinstance(files, dict):
+            raise GistFetchError("رد Gist الأرشيف بلا قاموس ملفات صالح")
+        return files
     except Exception as e:
-        raise GistFetchError(f"تعذّر قراءة ملفات Gist الأرشيف {gist_id}: {e}") from e
+        raise GistFetchError(f"تعذّر قراءة ملفات Gist الأرشيف {gist_id}: {_safe_error(e)}") from e
+
 
 
 def _create_new_gist(description="Market Scanner - أرشيف صفقات إضافي"):
-    """ينشئ Gist خاص جديد (يبدأ بملف README بسيط) ويرجع معرفه — يُستخدم عند تدوير الأرشيف."""
+    """ينشئ Gist خاص جديد (يبدأ بملف README بسيط) ويرجع معرفه — يُستخدم عند تدوير الأرشيف.
+    أي فشل يرفع GistFetchError (لا استثناء طلبات خامًا) كي يلتقطه save_all_state
+    فيبقي السجل كاملًا ويتابع الحفظ الرئيسي بدل إيقافه كله."""
     payload = {
         "description": description,
         "public": False,
         "files": {"README.md": {"content": "أرشيف صفقات مغلقة لبوت مسح السوق — يُدار تلقائيًا، لا تعدّل يدويًا."}},
     }
-    r = requests.post("https://api.github.com/gists", headers=_gist_headers(), json=payload, timeout=20)
-    r.raise_for_status()
-    return r.json()["id"]
+    try:
+        r = requests.post("https://api.github.com/gists", headers=_gist_headers(), json=payload, timeout=20)
+        r.raise_for_status()
+        new_id = r.json()["id"]
+    except Exception as e:
+        raise GistFetchError(f"تعذّر إنشاء Gist أرشيف جديد: {_safe_error(e)}") from e
+    if not isinstance(new_id, str) or not new_id:
+        raise GistFetchError("تعذّر إنشاء Gist أرشيف جديد: الرد بلا معرف صالح")
+    return new_id
+
 
 
 def _read_archive_chain(main_gist_files):
-    """يقرأ سلسلة Gists الأرشيف بأمان: ملف سلسلة تالف يرفع GistContentError (لا يُعتبر فارغًا
-    فتُكتب سلسلة جديدة فوقه وتضيع الأرشيفات القديمة). لو الملف غائب لكن توجد ملفات أرشيف
-    داخل الـGist الرئيسي، تُدرج GIST_ID أولًا بالسلسلة كي لا تُهمَل تلك الأرشيفات."""
-    raw = _gist_get_file(ARCHIVE_CHAIN_FILE, main_gist_files)
+    """يقرأ سلسلة Gists الأرشيف بأمان وبالقراءة الموحّدة (معالجة الاقتطاع).
+    ملف سلسلة موجود لكنه فارغ أو تالف أو ليس قائمة معرفات يرفع GistContentError
+    (لا يُعامل كأنه غير موجود فتُنشأ سلسلة بديلة وتنفصل الأرشيفات القديمة).
+    لو الملف غائب فعلًا لكن توجد ملفات أرشيف داخل الـGist الرئيسي، تُدرج
+    GIST_ID أولًا بالسلسلة كي لا تُهمَل تلك الأرشيفات."""
     chain = []
-    if raw:
-        try:
-            chain = json.loads(raw)
-            if not isinstance(chain, list):
-                raise ValueError("ليست قائمة")
-        except Exception as e:
-            raise GistContentError(f"{ARCHIVE_CHAIN_FILE} تالف — لن يُكتب فوقه: {e}") from e
+    if ARCHIVE_CHAIN_FILE in main_gist_files:
+        chain = _gist_read_json(main_gist_files[ARCHIVE_CHAIN_FILE], ARCHIVE_CHAIN_FILE)
+        if not isinstance(chain, list) or any(not isinstance(g, str) or not g for g in chain):
+            raise GistContentError(f"{ARCHIVE_CHAIN_FILE}: ليست قائمة معرفات صالحة — لن يُكتب فوقها")
     main_has_archive = any(fn.startswith(ARCHIVE_PREFIX) for fn in main_gist_files)
     if main_has_archive and GIST_ID and GIST_ID not in chain:
         chain.insert(0, GIST_ID)
@@ -2156,69 +2595,107 @@ def get_active_archive_gist(main_gist_files):
     return active_id, chain, active_files
 
 
+
+def _trade_fingerprint(trade):
+    """بصمة محتوى كاملة لصفقة مغلقة: نسختان متطابقتان تمامًا لهما البصمة نفسها،
+    وصفقتان مختلفتان في أي حقل (السعر، الوقت، النتيجة...) تختلف بصمتاهما.
+    تُستخدم لمنع ترحيل الصفقة نفسها مرتين دون حذف صفقات مختلفة تشترك في
+    الرمز والنوع ووقت الفتح فقط."""
+    return json.dumps(trade, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
+                      default=str)
+
+
 def archive_overflow(overflow_trades, main_gist_files):
     """
     يوزّع الصفقات القديمة الفائضة (التي خرجت من السجل النشط) على ملفات أرشيف مرقّمة
     (closed_trades_archive_0001.json, 0002.json, ...) داخل Gist أرشيف نشط، كل ملف
-    محدود بـARCHIVE_CHUNK_SIZE صفقة كحد أقصى (يبقيه تحت حد GitHub ~1MB بأمان). لما
-    عدد الملفات بالGist النشط يقارب 280، يُفتح Gist أرشيف جديد تلقائيًا (get_active_archive_gist)
-    بدل تجاوز حد GitHub الفعلي (300 ملف/Gist) الذي يوقف الحفظ نهائيًا.
+    محدود بـARCHIVE_CHUNK_SIZE صفقة كحد أقصى. لما عدد الملفات بالGist النشط يقارب
+    280، يُفتح Gist أرشيف جديد تلقائيًا (get_active_archive_gist).
+
+    قابلية إعادة التنفيذ: قبل الإلحاق نقرأ كل ملفات أرشيف الـGist المستهدف
+    ونستبعد من الفائض ما هو مؤرشف أصلًا (ببصمة المحتوى الكاملة وبعدد النسخ)،
+    فإذا نجح حفظ الأرشيف وفشل الحفظ الرئيسي ثم أُعيدت الدورة، لا تُرحَّل
+    الصفقات نفسها مرة ثانية؛ وإذا كان الفائض كله مؤرشفًا لا نكتب ملفات أرشيف
+    أصلًا ويكتفي الحفظ الرئيسي باقتطاع السجل وتسجيل السلسلة والفهرس.
 
     يرجع: (معرف Gist الأرشيف المستهدف, قاموس الملفات المطلوب كتابتها فيه,
            قاموس ملفات إضافية للـGist الرئيسي [سلسلة الـGists + الفهرس] إن تغيّرت).
+    أي فشل قراءة أو إنشاء يرفع GistContentError/GistFetchError ليبقي المستدعي
+    السجل كاملًا ويتابع الحفظ الرئيسي.
     """
     main_updates = {}
     if not overflow_trades:
         return None, {}, main_updates
+    if any(not isinstance(t, dict) for t in overflow_trades):
+        raise GistContentError("صفقات فائضة غير صالحة للأرشفة")
 
     target_gist_id, chain, archive_files = get_active_archive_gist(main_gist_files)
 
-    # لو الـGist تغيّر أو أُنشئ لأول مرة، حدّث سلسلة الـGists بالGist الرئيسي
-    try:
-        old_chain_raw = _gist_get_file(ARCHIVE_CHAIN_FILE, main_gist_files)
-        old_chain = json.loads(old_chain_raw) if old_chain_raw else []
-    except Exception:
-        old_chain = None  # تالف: get_active_archive_gist يكون قد رفع الخطأ قبل الوصول هنا
+    # لو الـGist تغيّر أو أُنشئ لأول مرة، حدّث سلسلة الـGists بالGist الرئيسي.
+    # السلسلة القديمة تُقرأ بالقراءة الموحّدة الصارمة؛ تالفها كان سيرفع قبل الوصول هنا.
+    old_chain = []
+    if ARCHIVE_CHAIN_FILE in main_gist_files:
+        old_chain = _gist_read_json(main_gist_files[ARCHIVE_CHAIN_FILE], ARCHIVE_CHAIN_FILE)
     if chain != old_chain:
         main_updates[ARCHIVE_CHAIN_FILE] = json.dumps(chain, ensure_ascii=False)
 
     archive_names = sorted(fn for fn in archive_files if fn.startswith(ARCHIVE_PREFIX))
+
+    # قراءة كل ملفات الأرشيف الحالية: لمعرفة ما هو مؤرشف أصلًا (منع التكرار عند
+    # إعادة التنفيذ بعد فشل جزئي) ولإكمال آخر ملف إن كان فيه مكان.
+    existing_counts = {}
+    last_content = []
+    idx = 1
+    for name in archive_names:
+        content = _gist_read_json_list(archive_files[name], name)
+        for trade in content:
+            fp = _trade_fingerprint(trade)
+            existing_counts[fp] = existing_counts.get(fp, 0) + 1
+        last_content = content
     if archive_names:
-        last_name = archive_names[-1]
-        idx = int(last_name[len(ARCHIVE_PREFIX):].replace(".json", ""))
-        # مهم: لو فشلت القراءة السليمة يُرفع GistContentError (لا نعتبر الملف فارغًا ولا نكتب فوقه)
-        last_content = _gist_read_json_list(archive_files[last_name], last_name)
-    else:
-        idx = 1
-        last_content = []
+        try:
+            idx = int(archive_names[-1][len(ARCHIVE_PREFIX):].replace(".json", ""))
+        except ValueError as e:
+            raise GistContentError(f"اسم ملف أرشيف غير صالح: {archive_names[-1]}") from e
+
+    # استبعاد ما هو مؤرشف أصلًا، بعدد النسخ: نسخة مؤرشفة واحدة تستبعد نسخة
+    # واحدة من الفائض، فلا تضيع صفقة ثانية مطابقة تمامًا لم تُؤرشف بعد.
+    remaining = []
+    for trade in overflow_trades:
+        fp = _trade_fingerprint(trade)
+        if existing_counts.get(fp, 0) > 0:
+            existing_counts[fp] -= 1
+            continue
+        remaining.append(trade)
 
     files_to_write = {}
-    remaining = list(overflow_trades)
+    if remaining:
+        # أكمل آخر ملف أرشيف موجود إن كان فيه مكان فارغ
+        space = ARCHIVE_CHUNK_SIZE - len(last_content)
+        if archive_names and space > 0:
+            last_content = list(last_content) + remaining[:space]
+            remaining = remaining[space:]
+            files_to_write[f"{ARCHIVE_PREFIX}{idx:04d}.json"] = json.dumps(
+                last_content, ensure_ascii=False, separators=(',', ':'))
+        # أنشئ ملفات أرشيف جديدة للباقي ضمن نفس الـGist النشط (حتى لو قارب الحد،
+        # نكمل هذي الدورة ونؤجل التدوير الفعلي للدورة القادمة)
+        while remaining:
+            idx += 1 if archive_names or files_to_write else 0
+            chunk = remaining[:ARCHIVE_CHUNK_SIZE]
+            remaining = remaining[ARCHIVE_CHUNK_SIZE:]
+            files_to_write[f"{ARCHIVE_PREFIX}{idx:04d}.json"] = json.dumps(
+                chunk, ensure_ascii=False, separators=(',', ':'))
 
-    # أكمل آخر ملف أرشيف موجود إن كان فيه مكان فارغ
-    space = ARCHIVE_CHUNK_SIZE - len(last_content)
-    if space > 0 and remaining:
-        last_content.extend(remaining[:space])
-        remaining = remaining[space:]
-        files_to_write[f"{ARCHIVE_PREFIX}{idx:04d}.json"] = json.dumps(last_content, ensure_ascii=False, separators=(',', ':'))
-
-    # أنشئ ملفات أرشيف جديدة للباقي ضمن نفس الـGist النشط (حتى لو قارب الحد، نكمل
-    # هذي الدورة ونؤجل التدوير الفعلي للدورة القادمة تفاديًا لتعقيد إضافي هنا)
-    while remaining:
-        idx += 1
-        chunk = remaining[:ARCHIVE_CHUNK_SIZE]
-        remaining = remaining[ARCHIVE_CHUNK_SIZE:]
-        files_to_write[f"{ARCHIVE_PREFIX}{idx:04d}.json"] = json.dumps(chunk, ensure_ascii=False, separators=(',', ':'))
-
-    # تحديث فهرس صغير بالGist الرئيسي: أي Gist يحتوي حاليًا آخر نطاق أرشيف مكتوب
-    try:
-        index_raw = _gist_get_file(ARCHIVE_INDEX_FILE, main_gist_files)
-        index = json.loads(index_raw) if index_raw else {}
-    except Exception:
-        index = {}
+    # فهرس صغير بالGist الرئيسي. فهرس موجود لكنه تالف يرفع خطأ صريحًا بدل
+    # استبداله بصمت؛ وعدد الملفات هو اتحاد الموجود والمكتوب فعلًا.
+    index = {}
+    if ARCHIVE_INDEX_FILE in main_gist_files:
+        index = _gist_read_json(main_gist_files[ARCHIVE_INDEX_FILE], ARCHIVE_INDEX_FILE)
+        if not isinstance(index, dict):
+            raise GistContentError(f"{ARCHIVE_INDEX_FILE}: ليس قاموسًا — لن يُكتب فوقه")
     index[target_gist_id] = {
         "last_updated": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "archive_files_count": len(archive_names) + len(files_to_write) - (1 if space > 0 and overflow_trades else 0),
+        "archive_files_count": len(set(archive_names) | set(files_to_write)),
     }
     main_updates[ARCHIVE_INDEX_FILE] = json.dumps(index, ensure_ascii=False)
 
@@ -2236,7 +2713,7 @@ def _gist_patch_files(files_dict, gist_id=None):
         return False
 
     payload = {"files": {fn: {"content": content} for fn, content in files_dict.items()}}
-    payload_size = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
+    payload_size = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
     print(f"💾 حجم Payload للحفظ في Gist {target_id}: {payload_size:,} بايت | ملفات: {list(files_dict.keys())}")
 
     last_err = None
@@ -2253,14 +2730,19 @@ def _gist_patch_files(files_dict, gist_id=None):
                 return True
             # rate limit — انتظر أطول
             if r.status_code == 429:
-                wait = 5 * attempt
-                print(f"⏳ Rate limit (429) — انتظار {wait} ثانية...")
-                time.sleep(wait)
+                last_err = f"HTTP 429: {_redact_secrets(r.text)[:200]}"
+                if attempt < 3:
+                    try:
+                        wait = min(60.0, max(5 * attempt, float(r.headers.get("Retry-After", 0))))
+                    except (TypeError, ValueError):
+                        wait = 5 * attempt
+                    print(f"⏳ Rate limit (429) — انتظار {wait} ثانية...")
+                    time.sleep(wait)
                 continue
-            last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+            last_err = f"HTTP {r.status_code}: {_redact_secrets(r.text)[:200]}"
             print(f"⚠️ فشل حفظ Gist (محاولة {attempt}): {last_err}")
         except Exception as e:
-            last_err = str(e)
+            last_err = _safe_error(e)
             print(f"⚠️ خطأ شبكي بحفظ Gist (محاولة {attempt}): {last_err}")
         if attempt < 3:
             time.sleep(2 * attempt)
@@ -2270,54 +2752,59 @@ def _gist_patch_files(files_dict, gist_id=None):
     return False
 
 
+
 def load_state(gist_files):
-    """يحمّل ذاكرة الإشارات المرسلة وآخر قيمة BTC Dominance من قاموس ملفات مُجلب مسبقًا."""
-    content = _gist_get_file(GIST_FILENAME, gist_files)
-    if not content:
+    """يحمّل ذاكرة الإشارات المرسلة وآخر قيمة BTC Dominance من قاموس ملفات مُجلب مسبقًا.
+    غياب الملف فعلًا يعني ذاكرة فارغة (أول تشغيل). أما وجوده مقتطعًا أو فارغًا
+    أو تالفًا أو بأنواع غير صالحة فيرفع GistContentError صريحًا، بدل البدء
+    بذاكرة فارغة ثم الكتابة فوق الذاكرة الحقيقية وإعادة إرسال التنبيهات."""
+    if GIST_FILENAME not in gist_files:
         return set(), None
-    try:
-        data = json.loads(content)
-        return set(data.get("alerted", [])), data.get("btc_dominance_prev")
-    except Exception as e:
-        print(f"تعذّر تحليل حالة Gist ({e}) — سيبدأ البوت بذاكرة فارغة.")
-        send_admin_alert(
-            f"تعذّر تحليل ذاكرة الإشارات المرسلة ({GIST_FILENAME}) — سيعمل البوت هذه "
-            f"التشغيلة بذاكرة فارغة، وقد يعيد إرسال تنبيهات لإشارات سبق إرسالها.\n"
-            f"التفاصيل: {e}"
-        )
-        return set(), None
+    data = _gist_read_json(gist_files[GIST_FILENAME], GIST_FILENAME)
+    if not isinstance(data, dict):
+        raise GistContentError(f"{GIST_FILENAME}: المحتوى ليس قاموس حالة — لن يُكتب فوقه")
+    alerted = data.get("alerted", [])
+    if not isinstance(alerted, list) or any(not isinstance(k, str) for k in alerted):
+        raise GistContentError(f"{GIST_FILENAME}: ذاكرة التنبيهات ليست قائمة مفاتيح صالحة")
+    dominance = data.get("btc_dominance_prev")
+    if dominance is not None and (isinstance(dominance, bool)
+                                   or not isinstance(dominance, (int, float))):
+        raise GistContentError(f"{GIST_FILENAME}: قيمة BTC Dominance غير صالحة")
+    return set(alerted), dominance
 
 
 class PositionsCorruptedError(Exception):
-    """يُرفع عند فشل تحليل JSON الخاص بالصفقات المفتوحة من Gist. بدل إرجاع [] بصمت (وهو ما
-    كان يعني عمليًا 'لا صفقات مفتوحة' ثم يُكتب لاحقًا فوق الصفقات الحقيقية في save_all_state),
+    """يُرفع عند فشل قراءة/تحليل JSON الخاص بالصفقات المفتوحة من Gist. بدل إرجاع [] بصمت (وهو ما
+    كان يعني عمليًا 'لا صفقات مفتوحة' ثم يُكتب لاحقًا فوق الصفقات الحقيقية في save_all_state)،
     نوقف التشغيلة كاملة احترازيًا — تمامًا كمنطق GistFetchError."""
     pass
 
 
 def load_positions(gist_files):
-    """يحمّل الصفقات المفتوحة قيد المتابعة من قاموس ملفات مُجلب مسبقًا.
-    يرفع PositionsCorruptedError عند فشل التحليل بدل إرجاع [] بصمت، لأن ذلك قد يؤدي
-    لاحقًا لكتابة حالة فارغة فوق صفقات مفتوحة حقيقية (فقدان تتبعها نهائيًا)."""
-    content = _gist_get_file(POSITIONS_GIST_FILE, gist_files)
-    if not content:
+    """يحمّل الصفقات المفتوحة قيد المتابعة من قاموس ملفات مُجلب مسبقًا، بالقراءة
+    الموحّدة التي تعالج المحتوى المقتطع. غياب الملف فعلًا يعني لا صفقات؛ أما
+    وجوده فارغًا أو تالفًا أو بأنواع غير صالحة فيرفع PositionsCorruptedError
+    بدل إرجاع [] بصمت وكتابة حالة فارغة فوق صفقات حقيقية."""
+    if POSITIONS_GIST_FILE not in gist_files:
         return []
     try:
-        return json.loads(content)
-    except Exception as e:
-        raise PositionsCorruptedError(f"تعذّر تحليل open_positions من Gist: {e}") from e
+        positions = _gist_read_json_list(gist_files[POSITIONS_GIST_FILE], POSITIONS_GIST_FILE)
+    except GistContentError as e:
+        raise PositionsCorruptedError(str(e)) from e
+    for pos in positions:
+        if not isinstance(pos.get("symbol"), str) or not pos["symbol"]:
+            raise PositionsCorruptedError(
+                f"{POSITIONS_GIST_FILE}: صفقة مفتوحة بلا رمز صالح — لن يُكتب فوق الملف")
+    return positions
 
 
 def load_closed(gist_files):
-    """السجل النشط للصفقات المغلقة (قراءة آمنة تتعامل مع المحتوى المقتطع عبر raw_url)."""
-    entry = gist_files.get(CLOSED_GIST_FILE)
-    if not entry:
+    """السجل النشط للصفقات المغلقة بالقراءة الموحّدة (معالجة الاقتطاع والتحقق).
+    غياب الملف يعني سجلًا فارغًا؛ فساده يرفع GistContentError صريحًا بدل إرجاع
+    قائمة فارغة صامتة تدهور النموذج التكيفي والإحصاءات دون علم أحد."""
+    if CLOSED_GIST_FILE not in gist_files:
         return []
-    try:
-        return _gist_read_json_list(entry, CLOSED_GIST_FILE)
-    except Exception as e:
-        print(f"⚠️ تعذّرت قراءة {CLOSED_GIST_FILE} للنموذج التكيفي: {e}")
-        return []
+    return _gist_read_json_list(gist_files[CLOSED_GIST_FILE], CLOSED_GIST_FILE)
 
 
 def _score_bucket(score):
@@ -2357,10 +2844,27 @@ def _finalize_bucket(bucket):
 
 
 def _adaptive_outcome_pnl(trade):
-    entry, exit_price = trade.get("entry"), trade.get("exit_price")
-    if not entry or not exit_price:
+    """النتيجة الصافية كما في الإحصاءات: الإغلاق الجزئي عند TP1 مرجّحًا بنسبته
+    مع خروج الباقي، لا سعر الخروج النهائي وحده. قيم فاسدة = لا نتيجة."""
+    try:
+        entry = float(trade.get("entry"))
+        exit_price = float(trade.get("exit_price"))
+    except (TypeError, ValueError):
         return None
-    return ((exit_price - entry) / entry * 100) - TRADING_FEE_PCT
+    if not (math.isfinite(entry) and math.isfinite(exit_price)) or entry <= 0 or exit_price <= 0:
+        return None
+    raw_pct = (exit_price - entry) / entry * 100
+    if trade.get("partial_done") and trade.get("partial_exit_price"):
+        try:
+            partial_price = float(trade["partial_exit_price"])
+            ratio = float(trade.get("partial_ratio") or TM_PARTIAL_RATIO)
+        except (TypeError, ValueError):
+            partial_price, ratio = None, None
+        if (partial_price is not None and math.isfinite(partial_price) and partial_price > 0
+                and ratio is not None and math.isfinite(ratio) and 0 < ratio < 1):
+            partial_pct = (partial_price - entry) / entry * 100
+            raw_pct = ratio * partial_pct + (1 - ratio) * raw_pct
+    return raw_pct - TRADING_FEE_PCT
 
 
 def _adaptive_type(trade):
@@ -2439,7 +2943,8 @@ def build_adaptive_model(history):
                 count = len(vals)
                 raw_edge = (sum(vals) / count) - baseline
                 shrink = count / (count + ADAPTIVE_PRIOR_TRADES)
-                edge = raw_edge * shrink
+                edge = max(-ADAPTIVE_FACTOR_EDGE_CAP,
+                           min(ADAPTIVE_FACTOR_EDGE_CAP, raw_edge * shrink))
                 entries[str(key)] = {
                     "n": count,
                     "avg_pnl": round(sum(vals) / count, 4),
@@ -2475,11 +2980,18 @@ def adaptive_signal_rank(r, signal_type, model, market_regime=None):
         item = ((type_model.get("factors") or {}).get(factor) or {}).get(key)
         if not item:
             continue
-        edge = float(item.get("edge", 0.0))
+        try:
+            edge = float(item.get("edge", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(edge):
+            continue
+        edge = max(-ADAPTIVE_FACTOR_EDGE_CAP, min(ADAPTIVE_FACTOR_EDGE_CAP, edge))
         score += edge
         evidence.append({"factor": factor, "state": key, "edge": edge, "n": item.get("n", 0)})
 
     # ملاحظة: market_regime لا يدخل في الدرجة هنا؛ تأثيره عبر regime_filter (REGIME_POLICY) في main().
+    score = max(-ADAPTIVE_TOTAL_EDGE_CAP, min(ADAPTIVE_TOTAL_EDGE_CAP, score))
     return round(score, 4), {"status": "active", "n": n, "evidence": evidence}
 
 
@@ -2593,22 +3105,42 @@ def _load_archive_trades(gist_files):
     return out
 
 
+
+def _new_trade_id():
+    """معرف صفقة ثابت فريد يُمنح عند الفتح ويبقى معها حتى الأرشيف."""
+    return uuid.uuid4().hex
+
+
 def _dedupe_trades(trades):
+    """إزالة التكرار بمعرف الصفقة الثابت إن وُجد، وإلا ببصمة المحتوى الكاملة.
+    صفقتان مختلفتان لا تُحذف إحداهما ولو اشتركتا في النوع والرمز ووقت الفتح،
+    والصفقات القديمة بلا معرف أو وقت فتح لا تتشارك مفتاحًا واحدًا؛ لا يُحذف
+    منها إلا المتطابق تمامًا في كل الحقول."""
     seen, merged = set(), []
     for t in trades:
-        k = (t.get("type", "official"), t.get("symbol"), t.get("opened_at"))
-        if k in seen:
+        if not isinstance(t, dict):
             continue
-        seen.add(k)
+        trade_id = t.get("trade_id")
+        key = ("id", trade_id) if isinstance(trade_id, str) and trade_id else ("fp", _trade_fingerprint(t))
+        if key in seen:
+            continue
+        seen.add(key)
         merged.append(t)
     return merged
 
 
+
 def load_closed_full(gist_files):
     """يحمّل الأرشيف الكامل للصفقات المغلقة (السجل النشط + كل ملفات الأرشيف عبر سلسلة
-    الـGists) لبناء النموذج التكيفي. للقراءة فقط ولا يكتب شيئًا. عند أي فشل نرجع للسجل
-    النشط فقط حتى لا يتعطل البوت. تُزال التكرارات بمفتاح (type, symbol, opened_at)."""
-    active = load_closed(gist_files)
+    الـGists) لبناء النموذج التكيفي. للقراءة فقط ولا يكتب شيئًا. عند فشل قراءة
+    أي جزء نصرّح بذلك في السجل ونرجع لما أمكن قراءته سليمًا، دون أن يمس ذلك
+    الحفظ: save_all_state يعيد قراءة السجل بنفسه ويرفض الكتابة فوق التالف.
+    تُزال النسخ المتطابقة تمامًا فقط ببصمة المحتوى الكاملة."""
+    try:
+        active = load_closed(gist_files)
+    except Exception as e:
+        print(f"⚠️ تعذّرت قراءة السجل النشط للنموذج التكيفي — سيُبنى من الأرشيف فقط: {_safe_error(e)}")
+        active = []
     try:
         all_trades = _load_archive_trades(gist_files)
         all_trades.extend(active)
@@ -2616,7 +3148,7 @@ def load_closed_full(gist_files):
         print(f"📚 تاريخ النموذج التكيفي: {len(merged)} صفقة (نشط {len(active)} + أرشيف {len(merged) - len(active)})")
         return merged
     except Exception as e:
-        print(f"⚠️ تعذّر تحميل الأرشيف الكامل للنموذج التكيفي — سيُستخدم السجل النشط فقط: {e}")
+        print(f"⚠️ تعذّر تحميل الأرشيف الكامل للنموذج التكيفي — سيُستخدم السجل النشط فقط: {_safe_error(e)}")
         return active
 
 
@@ -2831,7 +3363,8 @@ def compute_stats(history):
     }
 
 
-def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist_files):
+def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist_files,
+                   _message_ids_only=False):
     """
     يحفظ في نفس الطلب: حالة التنبيهات + BTC Dominance + الصفقات المفتوحة،
     ويُلحق أي صفقات أُغلقت هذا التشغيل بسجل closed_trades (مع ترحيل الفائض للأرشيف
@@ -2841,7 +3374,27 @@ def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist
 
     gist_files: نفس القاموس المُجلب مرة واحدة في بداية main() — بلا أي إعادة جلب هنا،
     كي لا يتعرض الحفظ لفشل شبكي مستقل في آخر لحظة.
+    يضبط _LAST_SAVE_SUCCEEDED بنتيجة الحفظ الرئيسي ليقرر main إرسال التنبيهات
+    المؤجلة أو حجبها، ويرجع الإحصائيات كما كان.
     """
+    global _LAST_SAVE_SUCCEEDED
+    _LAST_SAVE_SUCCEEDED = False
+    # حارس الكتابة: لا نكتب فوق ذاكرة تنبيهات أو صفقات مفتوحة موجودة لكنها
+    # تالفة/مقتطعة تعذّرت قراءتها كاملة. الفشل هنا صريح وبلا أي كتابة،
+    # فتبقى الحالة الحقيقية كما هي وتُحجب التنبيهات المؤجلة كعند فشل الحفظ.
+    try:
+        _old_alerted, _old_dominance = load_state(gist_files)
+        old_positions = load_positions(gist_files)
+    except (GistContentError, PositionsCorruptedError) as e:
+        print(f"❌ حالة محفوظة تالفة/غير مقروءة كاملة، لن يُكتب فوقها: {_safe_error(e)}")
+        send_admin_alert(
+            f"ملف حالة في Gist تالف أو تعذّرت قراءته كاملًا — لم يُحفظ شيء هذه "
+            f"التشغيلة كي لا يُكتب فوق الحالة الحقيقية، وحُجبت تنبيهات تغيير "
+            f"الحالة. يلزم فحص ملفات الحالة يدويًا.\nالتفاصيل: {_safe_error(e)}")
+        return None
+    # فشل جلب الهيمنة (None) لا يمحو القراءة السابقة، وإلا ضاع تحذير التحول
+    if btc_dominance is None:
+        btc_dominance = _old_dominance
     state_obj = {"alerted": sorted(alerted_symbols), "btc_dominance_prev": btc_dominance}
     files = {
         GIST_FILENAME: json.dumps(state_obj, ensure_ascii=False, separators=(',', ':')),
@@ -2853,9 +3406,9 @@ def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist
             try:
                 history = _gist_read_json_list(gist_files[CLOSED_GIST_FILE], CLOSED_GIST_FILE)
             except GistContentError as e:
-                print(f"❌ تعذّرت قراءة السجل النشط، لن يُكتب فوقه: {e}")
+                print(f"❌ تعذّرت قراءة السجل النشط، لن يُكتب فوقه: {_safe_error(e)}")
                 send_admin_alert(f"تعذّرت قراءة closed_trades.json — لم تُسجَّل الصفقات المغلقة بعد، "
-                                 f"أُبقيت بقائمة المفتوحة وتُعاد معالجتها بالتشغيلة القادمة: {e}")
+                                 f"أُبقيت بقائمة المفتوحة وتُعاد معالجتها بالتشغيلة القادمة: {_safe_error(e)}")
         else:
             history = []
 
@@ -2866,10 +3419,7 @@ def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist
         positions_to_save = list(positions) + list(closed_delta)
 
     # لا نحفظ positions إذا لم تتغير — يقلل حجم الطلب وعدد مرات الكتابة على Gist
-    try:
-        old_positions = json.loads(_gist_get_file(POSITIONS_GIST_FILE, gist_files) or "[]")
-    except Exception:
-        old_positions = []
+    # (old_positions قُرئت بالقراءة الموحّدة الصارمة في حارس الكتابة أعلاه)
     if old_positions != positions_to_save:
         files[POSITIONS_GIST_FILE] = json.dumps(positions_to_save, ensure_ascii=False, separators=(',', ':'))
 
@@ -2881,29 +3431,58 @@ def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist
         # إذا تجاوز السجل النشط الحد، تُرحَّل أقدم الصفقات لملفات الأرشيف بدل حذفها نهائيًا —
         # لا يُفقد أي شيء، والسجل النشط يبقى دائمًا صغيرًا وسريع القراءة
         if len(history) > ACTIVE_HISTORY_SIZE:
-            overflow = history[:-ACTIVE_HISTORY_SIZE]
+            # حد لكل دورة: فائض ضخم لا ينشئ ملفات أرشيف بلا حد في طلب واحد؛
+            # ما فوق الحد يبقى في السجل النشط ويُرحَّل في الدورات التالية
+            overflow_all = history[:-ACTIVE_HISTORY_SIZE]
+            overflow = overflow_all[:ARCHIVE_MAX_TRADES_PER_RUN]
+            deferred_overflow = overflow_all[ARCHIVE_MAX_TRADES_PER_RUN:]
+            if deferred_overflow:
+                print(f"📚 ترحيل الأرشيف محدود هذه الدورة: {len(overflow)} الآن و"
+                      f"{len(deferred_overflow)} تبقى بالسجل النشط للدورة التالية")
             full_history = history
-            history = history[-ACTIVE_HISTORY_SIZE:]
+            history = deferred_overflow + history[-ACTIVE_HISTORY_SIZE:]
             try:
                 archive_gist_id, archive_files, main_updates = archive_overflow(overflow, gist_files)
             except (GistContentError, GistFetchError) as e:
                 # فشل قراءة الأرشيف: لا نكتب فوقه ولا نقتطع السجل النشط، فلا تضيع أي صفقة؛
                 # يُعاد ترحيل الفائض تلقائيًا بالتشغيلة القادمة.
-                print(f"❌ تعذّر ترحيل الأرشيف هذه الدورة (لم يُفقد شيء): {e}")
-                send_admin_alert(f"تعذّر ترحيل الصفقات للأرشيف، أُبقيت بالسجل النشط مؤقتًا: {e}")
+                print(f"❌ تعذّر ترحيل الأرشيف هذه الدورة (لم يُفقد شيء): {_safe_error(e)}")
+                send_admin_alert(f"تعذّر ترحيل الصفقات للأرشيف، أُبقيت بالسجل النشط مؤقتًا: {_safe_error(e)}")
                 history = full_history
                 archive_gist_id, archive_files, main_updates = None, {}, {}
-            files.update(main_updates)  # سلسلة الـGists + الفهرس، تُحفظ بالGist الرئيسي
-            if archive_gist_id and archive_files:
-                if archive_gist_id == GIST_ID:
-                    files.update(archive_files)  # نفس الـGist الرئيسي، تُدمج بحفظة واحدة
+            if archive_gist_id and archive_files and archive_gist_id == GIST_ID:
+                # نفس الـGist الرئيسي: الأرشيف والسجل المقتطع والسلسلة والفهرس
+                # في طلب حفظ واحد، فلا فشل جزئي بينها.
+                files.update(main_updates)
+                files.update(archive_files)
+            elif archive_gist_id and archive_files:
+                # Gist أرشيف منفصل: ترتيب آمن قابل لإعادة التنفيذ على ثلاث خطوات.
+                # 1) تسجيل سلسلة الـGists في الرئيسي أولًا (إن تغيّرت) حتى لا يضيع
+                #    معرف أرشيف جديد لو فشل ما بعده ويبقى يتيمًا.
+                # 2) حفظ ملفات الأرشيف (مستبعدًا منها ما هو مؤرشف أصلًا).
+                # 3) الحفظ الرئيسي النهائي بالسجل المقتطع والفهرس.
+                # فشل أي خطوة يبقي السجل كاملًا في الرئيسي، وإعادة الدورة
+                # تستبعد المؤرشف ببصمته فلا تكرار ولا فقدان.
+                chain_update = {k: v for k, v in main_updates.items()
+                                if k == ARCHIVE_CHAIN_FILE}
+                chain_ok = _gist_patch_files(chain_update) if chain_update else True
+                archived_ok = bool(chain_ok) and _gist_patch_files(
+                    archive_files, gist_id=archive_gist_id)
+                if archived_ok:
+                    files.update(main_updates)
                 else:
-                    archived_ok = _gist_patch_files(archive_files, gist_id=archive_gist_id)
-                    if not archived_ok:
-                        # لا نقتطع السجل النشط لو لم يُحفظ الأرشيف — وإلا تضيع الصفقات الفائضة نهائيًا
-                        print(f"❌ فشل حفظ ملفات الأرشيف بـGist منفصل ({archive_gist_id}) — "
-                              f"أُبقي الفائض بالسجل النشط وتُعاد المحاولة لاحقًا")
-                        history = full_history
+                    print(f"❌ فشل تسجيل السلسلة أو حفظ ملفات الأرشيف بـGist منفصل "
+                          f"({archive_gist_id}) — أُبقي الفائض بالسجل النشط وتُعاد المحاولة لاحقًا")
+                    history = full_history
+                    # السلسلة وحدها تُحفظ مع الرئيسي (معرف الأرشيف لا يضيع)،
+                    # والفهرس لا يُحدَّث كي لا يشير إلى ملفات لم تُحفظ.
+                    files.update(chain_update)
+            else:
+                # لا ملفات أرشيف جديدة: الفائض مؤرشف أصلًا من محاولة سابقة نجح
+                # أرشيفها وفشل رئيسيها، أو فشل الترحيل فبقي السجل كاملًا.
+                # في الحالتين تُحفظ السلسلة والفهرس مع الرئيسي فقط عند نجاح
+                # الترحيل؛ وعند فشله تكون main_updates فارغة أصلًا.
+                files.update(main_updates)
 
         files[CLOSED_GIST_FILE] = json.dumps(history, ensure_ascii=False, separators=(',', ':'))
 
@@ -2914,19 +3493,34 @@ def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist
             stats_trades = _dedupe_trades(_load_archive_trades(gist_files) + full_for_stats)
             stats = compute_stats(stats_trades)
         except Exception as e:
-            print(f"⚠️ تعذّر تحميل الأرشيف الكامل للإحصائيات — لم يُحدَّث stats.json هذه الدورة: {e}")
+            print(f"⚠️ تعذّر تحميل الأرشيف الكامل للإحصائيات — لم يُحدَّث stats.json هذه الدورة: {_safe_error(e)}")
         if stats:
             files[STATS_GIST_FILE] = json.dumps(stats, ensure_ascii=False, separators=(',', ':'))
 
     saved_ok = _gist_patch_files(files)
+    _LAST_SAVE_SUCCEEDED = bool(saved_ok)
     if not saved_ok:
         print("❌ لم يُحفظ شيء في Gist — الصفقات المفتوحة والسجل المغلق غير محفوظين!")
-        send_admin_alert(
-            "فشل الحفظ في Gist بعد كل المحاولات — الصفقات المفتوحة والسجل المغلق "
-            "لهذه التشغيلة لم يُحفظا. قد تتكرر تنبيهات لصفقات سبق إرسالها، أو تُفقد "
-            "متابعة صفقات مفتوحة."
-        )
-    return stats
+        if _message_ids_only:
+            # الحفظ الرئيسي نجح والتنبيهات أُرسلت؛ الفشل هنا يخص معرفات
+            # الرسائل فقط، فلا تكرار للتنبيهات وإنما قد يتعذر شطب الأصلية.
+            send_admin_alert(
+                "فشل حفظ معرفات رسائل الإشارات الجديدة في Gist — الصفقات وذاكرة "
+                "التنبيه محفوظتان والتنبيهات أُرسلت مرة واحدة، لكن قد يتعذر شطب "
+                "الرسالة الأصلية عند إغلاق الصفقة."
+            )
+        elif not GIST_TOKEN or not GIST_ID:
+            send_admin_alert(
+                "لا إعداد لحفظ الحالة (GIST_TOKEN/GIST_ID غير موجودين) — "
+                "الصفقات والسجل لا يُحفظان، وقد تتكرر التنبيهات كل تشغيلة."
+            )
+        else:
+            send_admin_alert(
+                "فشل الحفظ في Gist بعد كل المحاولات — الصفقات المفتوحة والسجل المغلق "
+                "لهذه التشغيلة لم يُحفظا، وحُجبت تنبيهات تغيير الحالة حتى لا تتكرر؛ "
+                "ستُعاد توليدها من الحالة القديمة في التشغيلة التالية."
+            )
+    return stats if saved_ok else None
 
 
 # ---------------- تتبع الصفقات المفتوحة (TP / SL) ----------------
@@ -2937,6 +3531,7 @@ def open_new_positions(positions, fresh_signals, market_regime=None):
         if r.get("entry") is None:
             continue  # لا خطة دخول (تجنب شراء) -> لا داعي لتتبعها
         positions.append({
+            "trade_id": _new_trade_id(),
             "market_regime": market_regime,
             **_regime_trade_fields(),
             "symbol": r["symbol"],
@@ -2989,6 +3584,7 @@ def open_new_early_positions(positions, fresh_early_signals, market_regime=None)
         if r.get("early_entry") is None:
             continue
         positions.append({
+            "trade_id": _new_trade_id(),
             "market_regime": market_regime,
             **_regime_trade_fields(),
             "symbol": r["symbol"],
@@ -3038,6 +3634,7 @@ def open_new_breakout_positions(positions, fresh_breakout_signals, market_regime
         if r.get("breakout_entry") is None:
             continue
         positions.append({
+            "trade_id": _new_trade_id(),
             "market_regime": market_regime,
             **_regime_trade_fields(),
             "symbol": r["symbol"],
@@ -3078,6 +3675,7 @@ def open_new_experimental_positions(positions, fresh_experimental_signals, marke
         if r.get("experimental_entry") is None:
             continue
         positions.append({
+            "trade_id": _new_trade_id(),
             "market_regime": market_regime,
             **_regime_trade_fields(),
             "symbol": r["symbol"],
@@ -3111,13 +3709,13 @@ def open_new_experimental_positions(positions, fresh_experimental_signals, marke
         })
 
 
-TIME_STOP_HOURS = float(os.environ.get("TIME_STOP_HOURS", "96"))  # سقف زمني أقصى (شبكة أمان) قبل اعتبار الصفقة منتهية الصلاحية — افتراضيًا 4 أيام
+TIME_STOP_HOURS = _env_float("TIME_STOP_HOURS", 96, 0, 100000, min_exclusive=True)  # سقف زمني أقصى (شبكة أمان) قبل اعتبار الصفقة منتهية الصلاحية — افتراضيًا 4 أيام
 # شموع مراقبة أدق من شمعة الإشارة: نستخدم High/Low للشموع المغلقة لتفادي فقدان TP/SL
 # بين تشغيلتين متباعدتين. عند تعارض TP وSL داخل الشمعة نفسها نعتمد SL أولًا بشكل محافظ
 # لأن OHLC لا يخبرنا بترتيب الحركة داخل الشمعة.
-MONITOR_INTERVAL = os.environ.get("MONITOR_INTERVAL", "5m")
-MONITOR_KLINE_LIMIT = int(os.environ.get("MONITOR_KLINE_LIMIT", "1000"))
-MONITOR_MAX_PAGES = int(os.environ.get("MONITOR_MAX_PAGES", "3"))
+MONITOR_INTERVAL = _env_choice("MONITOR_INTERVAL", "5m", {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"})
+MONITOR_KLINE_LIMIT = _env_int("MONITOR_KLINE_LIMIT", 1000, 1, 1000)
+MONITOR_MAX_PAGES = _env_int("MONITOR_MAX_PAGES", 3, 1, 100)
 
 
 def _hours_since(opened_at_str):
@@ -3155,36 +3753,44 @@ def format_duration(hours):
 
 
 def format_sl_hit(pos, price):
+    """رسالة إغلاق عند الوقف بسعر الخروج الفعلي، مميزة التعادل وقفل الربح
+    عن وقف الخسارة الأصلي حتى لا تُعرض نتيجة موجبة كنزول."""
     entry = pos["entry"]
-    sl = pos["sl"]
-    pct_drop = (sl - entry) / entry * 100
+    pct = (price - entry) / entry * 100
     duration = format_duration(_hours_since(pos["opened_at"]))
-    type_labels = {"early": "❌ (إشارة مبكرة) ", "breakout": "❌ (إشارة انفجار) ", "experimental": "❌ (إشارة تجريبية) "}
-    header = type_labels.get(pos.get("type"), "❌ ")
+    type_labels = {"early": "(إشارة مبكرة) ", "breakout": "(إشارة انفجار) ", "experimental": "(إشارة تجريبية) "}
+    label = type_labels.get(pos.get("type"), "")
+    if pos.get("sl_before_reversal_lock") is not None and price > entry:
+        header = f"🔒 قفل ربح عند الوقف المنقول {label}"
+    elif pos.get("be_done") or price >= _breakeven_price(pos):
+        header = f"🛡️ إغلاق عند التعادل {label}"
+    else:
+        header = f"❌ ضرب وقف الخسارة {label}"
     return (
         f"{header}{pos['symbol'].replace('USDT', '/USDT')}\n"
         f"سعر الدخول: {entry:.6g}\n"
-        f"SL: {sl:.6g}\n"
-        f"نسبة النزول: {pct_drop:.2f}%\n"
-        f"المدة الزمنية لضرب وقف الخسارة: {duration}"
+        f"سعر الخروج: {price:.6g}\n"
+        f"النتيجة: {pct:+.2f}%\n"
+        f"المدة الزمنية حتى الإغلاق: {duration}"
     )
 
 
 def format_tp_hit(pos, price):
+    """رسالة تحقق هدف بسعر الخروج الفعلي ورقم الهدف الصحيح: بعد الإغلاق
+    الجزئي الهدف القائم هو TP2 الممتد لا TP1."""
     entry = pos["entry"]
-    tp = pos["tps"][0]
-    pct_gain = (tp - entry) / entry * 100
+    pct_gain = (price - entry) / entry * 100
     duration = format_duration(_hours_since(pos["opened_at"]))
     type_labels = {"early": "✅ (إشارة مبكرة) ", "breakout": "✅ (إشارة انفجار) ", "experimental": "✅ (إشارة تجريبية) "}
     header = type_labels.get(pos.get("type"), "✅ ")
+    tp_label = "TP2" if pos.get("partial_done") else "TP1"
     return (
         f"{header}{pos['symbol'].replace('USDT', '/USDT')}\n"
         f"سعر الدخول: {entry:.6g}\n"
-        f"TP1: {tp:.6g}\n"
-        f"نسبة الصعود: +{pct_gain:.2f}%\n"
+        f"{tp_label}: {price:.6g}\n"
+        f"نسبة الصعود: {pct_gain:+.2f}%\n"
         f"المدة الزمنية لتحقيق الهدف: {duration}"
     )
-
 
 def _parse_opened_epoch_ms(opened_at_str):
     try:
@@ -3194,19 +3800,32 @@ def _parse_opened_epoch_ms(opened_at_str):
         return None
 
 
-def fetch_monitor_candles(symbol, start_ms, end_ms=None):
-    """يجلب شموع المراقبة المغلقة منذ فتح الصفقة، مع pagination عند الحاجة.
+def _interval_ms(interval):
+    """مدة الإطار بالميلي ثانية للإطارات المدعومة، أو None لغير المعروف."""
+    units = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+    try:
+        return int(interval[:-1]) * units[interval[-1]]
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
 
-    الهدف هو عدم الاعتماد على السعر الحالي فقط: إذا وصل السعر إلى TP/SL ثم عاد
-    قبل تشغيل السكربت التالي، نستطيع اكتشاف الحدث من High/Low للشموع السابقة.
+
+def fetch_monitor_candles(symbol, start_ms, end_ms=None):
+    """يجلب شموع المراقبة المغلقة منذ فتح الصفقة، جلبًا أماميًا من المؤشر.
+
+    الجلب الأمامي (من الأقدم) يضمن تغطية بداية الفترة أولًا: عند تجاوز حد
+    الصفحات تبقى الفترة المتبقية للتشغيلة التالية ويتقدّم المؤشر فقط فوق ما
+    غُطّي فعلًا، بدل جلب الأحدث وتخطي فجوة قديمة بصمت قد تخفي ضرب وقف/هدف.
+    فجوة داخلية في الشموع توقف الإرجاع عندها مع تحذير صريح، فلا يتقدّم
+    المؤشر فوق فترة لم تُفحص.
     """
     if start_ms is None:
         return []
     if end_ms is None:
         end_ms = int(time.time() * 1000)
+    step_ms = _interval_ms(MONITOR_INTERVAL)
 
     all_klines = []
-    cursor_end = end_ms
+    cursor_start = start_ms
     for _ in range(max(1, MONITOR_MAX_PAGES)):
         r = _request_with_retry(
             f"{BASE_URL}/klines",
@@ -3214,33 +3833,52 @@ def fetch_monitor_candles(symbol, start_ms, end_ms=None):
                 "symbol": symbol,
                 "interval": MONITOR_INTERVAL,
                 "limit": MONITOR_KLINE_LIMIT,
-                "endTime": cursor_end,
+                "startTime": cursor_start,
+                "endTime": end_ms,
             },
         )
         batch = r.json() or []
         if not batch:
             break
-        # Binance تعيد الأقدم -> الأحدث داخل الدفعة.
-        all_klines = batch + all_klines
-        oldest_open = int(batch[0][0])
-        if oldest_open <= start_ms or len(batch) < MONITOR_KLINE_LIMIT:
+        batch = sorted(batch, key=lambda x: int(x[0]))
+        all_klines.extend(batch)
+        last_open = int(batch[-1][0])
+        if len(batch) < MONITOR_KLINE_LIMIT or step_ms is None:
             break
-        cursor_end = oldest_open - 1
+        cursor_start = last_open + step_ms
+        if cursor_start > end_ms:
+            break
+    else:
+        if all_klines and step_ms is not None:
+            last_close = int(all_klines[-1][6])
+            if last_close + step_ms < end_ms:
+                print(f"⚠️ [شموع مراقبة] {symbol}: الفترة أطول من حد الصفحات — "
+                      f"غُطّيت حتى {last_close} فقط، والباقي للتشغيلة التالية دون تخطي")
 
-    # فقط الشموع التي بدأت بعد لحظة فتح الصفقة، والشموع المغلقة فعليًا.
     now_ms = int(time.time() * 1000)
     out = []
     seen = set()
+    prev_open = None
     for k in sorted(all_klines, key=lambda x: int(x[0])):
         open_ms, close_ms = int(k[0]), int(k[6])
         if open_ms < start_ms or close_ms > now_ms:
             continue
         if open_ms in seen:
             continue
+        if step_ms is not None:
+            expected = (prev_open + step_ms) if prev_open is not None else None
+            if expected is not None and open_ms > expected + step_ms // 2:
+                print(f"⚠️ [شموع مراقبة] {symbol}: فجوة شموع بين {prev_open} و{open_ms} — "
+                      f"أُوقف التقدم عند الفجوة حتى تُفحص الفترة كاملة")
+                break
+            if prev_open is None and open_ms > start_ms + step_ms + step_ms // 2:
+                print(f"⚠️ [شموع مراقبة] {symbol}: أول شمعة متاحة {open_ms} بعد بداية "
+                      f"المراقبة {start_ms} بفجوة — لا تقدّم فوق فترة غير مفحوصة")
+                break
         seen.add(open_ms)
+        prev_open = open_ms
         out.append(k)
     return out
-
 
 def _monitor_candle_map(positions):
     """يجلب شموع المراقبة مرة واحدة لكل رمز، لا مرة لكل صفقة."""
@@ -3251,7 +3889,13 @@ def _monitor_candle_map(positions):
             continue
         cursor_ms = pos.get("monitor_cursor_ms")
         try:
-            start_ms = max(opened_ms, int(cursor_ms) + 1) if cursor_ms is not None else opened_ms
+            if cursor_ms is not None:
+                start_ms = max(opened_ms, int(cursor_ms) + 1)
+            else:
+                # شمعة الفتح نفسها تُجلب أيضًا (بدايتها قبل لحظة الفتح) وتُعالج
+                # بإغلاقها فقط في check_open_positions، لا بقمتها وقاعها
+                step_ms = _interval_ms(MONITOR_INTERVAL)
+                start_ms = (opened_ms - opened_ms % step_ms) if step_ms else opened_ms
         except (TypeError, ValueError):
             start_ms = opened_ms
         sym = pos.get("symbol")
@@ -3265,7 +3909,7 @@ def _monitor_candle_map(positions):
         try:
             result[sym] = fetch_monitor_candles(sym, start_ms)
         except Exception as e:
-            print(f"⚠️ تعذر جلب شموع المراقبة لـ {sym}: {e}")
+            print(f"⚠️ تعذر جلب شموع المراقبة لـ {sym}: {_safe_error(e)}")
             result[sym] = []
     return result
 
@@ -3277,11 +3921,17 @@ def _breakeven_price(pos):
 
 def _pos_risk(pos):
     """المخاطرة الأصلية R بوحدة السعر (مع توافقية الصفقات القديمة التي بلا initial_risk)."""
-    risk = pos.get("initial_risk")
-    if risk and risk > 0:
+    try:
+        risk = float(pos.get("initial_risk"))
+    except (TypeError, ValueError):
+        risk = None
+    if risk is not None and math.isfinite(risk) and risk > 0:
         return risk
-    entry, sl = pos.get("entry"), pos.get("sl")
-    if entry and sl is not None and entry > sl:
+    try:
+        entry, sl = float(pos.get("entry")), float(pos.get("sl"))
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isfinite(entry) and math.isfinite(sl) and entry > sl > 0:
         return entry - sl
     return 0.0
 
@@ -3335,11 +3985,15 @@ def format_reversal_lock(pos, new_sl, market_note=""):
 
 
 def apply_trade_management(pos, events, price_map_symbol_price, notify=True, silent=False):
-    """محرك إدارة الصفقة: يُطبَّق على شموع مراقبة جديدة قبل فحص الإغلاق.
+    """محرك إدارة الصفقة لشمعة مراقبة واحدة.
 
-    يعالج الشموع بالترتيب الزمني ويحدّث مراحل الصفقة (Breakeven -> إغلاق جزئي عند TP1
-    -> Trailing على العداء). يُعدّل pos في المكان (sl/tps/حقول الحالة) ويرسل إشعار
-    تيليجرام لكل مرحلة مرة واحدة. الإغلاق النهائي نفسه يبقى بيد فاحص TP/SL بعده.
+    يُستدعى من check_open_positions مرة لكل شمعة، بعد فحص وقف الخسارة الذي كان
+    قائمًا عند بداية تلك الشمعة وقبل فحص هدفها، حتى لا تُفعَّل أي مرحلة بناءً على
+    شمعة لاحقة ثم تُطبَّق بأثر رجعي على شمعة سابقة. يحدّث مراحل الصفقة
+    (Breakeven -> إغلاق جزئي عند TP1 -> Trailing على العداء) ويُعدّل pos في المكان
+    (sl/tps/حقول الحالة) ويرسل إشعار تيليجرام لكل مرحلة مرة واحدة. الوقف الجديد
+    الذي تنتجه هذه الشمعة يسري من الشمعة التالية، لأن ترتيب القمة والقاع داخل
+    الشمعة نفسها غير معروف من OHLC. الإغلاق النهائي يبقى بيد فاحص TP/SL.
     """
     if not TM_ENABLED:
         return
@@ -3361,7 +4015,7 @@ def apply_trade_management(pos, events, price_map_symbol_price, notify=True, sil
                 pos["sl_before_be"] = pos["sl"]
                 pos["sl"] = be
             pos["be_done"] = True
-            pos["be_triggered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            pos["be_triggered_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(candle_open_ms / 1000))
             if notify and not silent:
                 send_telegram(format_be_moved(pos, pos["sl"]))
 
@@ -3376,7 +4030,7 @@ def apply_trade_management(pos, events, price_map_symbol_price, notify=True, sil
             pos["partial_done"] = True
             pos["partial_exit_price"] = tp1_orig
             pos["partial_ratio"] = TM_PARTIAL_RATIO
-            pos["partial_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            pos["partial_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(candle_open_ms / 1000))
             # SL يتجه للتعادل احتياطًا (لو المرحلة 1 لم تُفعّل بعد بسبب فجوة حادة)
             be = _breakeven_price(pos)
             if be > pos["sl"]:
@@ -3399,22 +4053,74 @@ def apply_trade_management(pos, events, price_map_symbol_price, notify=True, sil
                         send_telegram(format_trail_moved(pos, pos["sl"]))
 
 
+def _position_invalid_reason(pos):
+    """سبب تلف صفقة مفتوحة يمنع تقييمها بأمان، أو None إن كانت سليمة.
+    الوقف قد يعلو الدخول شرعيًا بعد التعادل/التتبع، فلا نشترط وقفًا دون الدخول."""
+    if not isinstance(pos, dict):
+        return "ليست قاموسًا"
+    if not isinstance(pos.get("symbol"), str) or not pos["symbol"]:
+        return "رمز غير صالح"
+    if _parse_opened_epoch_ms(pos.get("opened_at")) is None:
+        return "opened_at مفقود أو غير صالح"
+    for field in ("entry", "sl"):
+        raw = pos.get(field)
+        # لا تحويل صامت: النص الرقمي تلف يُعزل خامًا كما هو، لأن بقية
+        # الحساب والتنسيق يفترضان رقمًا فعليًا وينهاران عند الإغلاق.
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return f"{field} غير رقمي"
+        value = float(raw)
+        if not math.isfinite(value) or value <= 0:
+            return f"{field} غير موجب أو غير منتهٍ"
+    tps = pos.get("tps")
+    if tps is not None:
+        if not isinstance(tps, (list, tuple)):
+            return "tps ليست قائمة"
+        for tp in tps:
+            if isinstance(tp, bool) or not isinstance(tp, (int, float)):
+                return "هدف غير رقمي"
+            value = float(tp)
+            if not math.isfinite(value) or value <= 0:
+                return "هدف غير موجب أو غير منتهٍ"
+    return None
+
+
 def check_open_positions(positions, price_map, monitor_map=None):
-    """يتابع TP1 وSL فقط ويغلق الصفقة نهائيًا عند تحقق أي منهما.
-    (النسخة المطورة: قبل فحص الإغلاق تُمرَّر شموع المراقبة الجديدة عبر محرك الإدارة
-    apply_trade_management الذي يشغّل مراحل Breakeven/الجزئي/Trailing على الصفقة)."""
+    """يتابع الصفقات المفتوحة في حلقة زمنية واحدة لكل صفقة.
+
+    تُعالج شموع المراقبة مرتبة زمنيًا، وكل شمعة تُحسم بالكامل قبل التي بعدها:
+    وقف بداية الشمعة أولًا، ثم مراحل الإدارة من قمتها، ثم هدفها، مع إيقاف
+    الاحتساب عند مهلة الصفقة. عند غياب شموع جديدة يُفحص السعر الحالي الطازج
+    ضد الوقف والهدف بدل ترك الصفقة مفتوحة بلا حسم."""
     still_open, closed_now = [], []
     monitor_map = monitor_map or {}
 
     for pos in positions:
         # صفقة أُغلقت سابقًا لكن لم يُحفظ إغلاقها بالسجل (تعذّرت قراءة closed_trades.json بتلك الدورة):
         # تُرحَّل مباشرة للسجل بدون إعادة تقييم ولا إعادة إرسال رسالة النتيجة.
-        if pos.get("closed_reason") and pos.get("exit_price") is not None and pos.get("closed_at"):
+        if (isinstance(pos, dict) and pos.get("closed_reason")
+                and pos.get("exit_price") is not None and pos.get("closed_at")):
             closed_now.append(pos)
+            continue
+
+        # عزل الصفقة التالفة: حقل فاسد في صفقة واحدة لا يوقف تتبع البقية ولا
+        # تُحذف الصفقة ولا تُغلق خطأً؛ تبقى مفتوحة كما هي مع تحذير صريح.
+        _invalid = _position_invalid_reason(pos)
+        if _invalid:
+            _label = pos.get("symbol") if isinstance(pos, dict) else type(pos).__name__
+            print(f"⚠️ صفقة مفتوحة تالفة عُزلت دون إيقاف التتبع "
+                  f"({_label!r}): {_invalid} — يلزم فحصها يدويًا")
+            still_open.append(pos)
             continue
 
         symbol = pos["symbol"]
         price = price_map.get(symbol)
+        try:
+            price = float(price) if price is not None else None
+            if price is not None and not (math.isfinite(price) and price > 0):
+                price = None
+        except (TypeError, ValueError):
+            price = None
+        price_is_current = price is not None
         candles = monitor_map.get(symbol) or []
 
         if price is None and candles:
@@ -3429,61 +4135,135 @@ def check_open_positions(positions, price_map, monitor_map=None):
         silent = pos.get("alert_message_id") is None and pos.get("type") == "early"
         events = []
         opened_ms = _parse_opened_epoch_ms(pos.get("opened_at")) or 0
-        try:
-            cursor_ms = int(pos.get("monitor_cursor_ms", opened_ms))
-        except (TypeError, ValueError):
-            cursor_ms = opened_ms
+        step_ms = _interval_ms(MONITOR_INTERVAL)
+        opening_candle_ms = (opened_ms - opened_ms % step_ms) if (opened_ms and step_ms) else None
+        if pos.get("monitor_cursor_ms") is None:
+            # أول فحص: شمعة الفتح مشمولة. قاعدتها الموثقة: تُعالج بإغلاقها فقط
+            # (high=low=close) لأن قمتها وقاعها قد يسبقان الدخول فلا يصح
+            # الاحتجاج بهما، بينما إغلاقها بعد الدخول حتمًا. هكذا لا تضيع
+            # حركة مستدامة في بقية شمعة الفتح ولا يُخترع ضرب وقف/هدف قبل الدخول.
+            cursor_ms = (opening_candle_ms - 1) if opening_candle_ms is not None else opened_ms
+        else:
+            try:
+                cursor_ms = int(pos.get("monitor_cursor_ms"))
+            except (TypeError, ValueError):
+                cursor_ms = opened_ms
 
+        seen_candles = set()
         for k in candles:
             try:
                 candle_open_ms = int(k[0])
-                if candle_open_ms <= cursor_ms:
+                if candle_open_ms <= cursor_ms or candle_open_ms in seen_candles:
                     continue
-                events.append((candle_open_ms, float(k[2]), float(k[3]), float(k[4])))
+                seen_candles.add(candle_open_ms)
+                high, low, close = float(k[2]), float(k[3]), float(k[4])
+                if opening_candle_ms is not None and candle_open_ms == opening_candle_ms:
+                    high = low = close
+                events.append((candle_open_ms, high, low, close))
             except Exception:
                 continue
+        # الترتيب الزمني شرط أساسي: لا نثق بترتيب وصول الشموع من أي مصدر.
+        events.sort(key=lambda event: event[0])
 
-        # محرك الإدارة أولًا (Breakeven / جزئي / Trailing) — قد يرفع SL قبل فحص الإغلاق
-        apply_trade_management(pos, events, price, notify=True, silent=silent)
+        def _close_position(reason, exit_price, closed_at, source, candle_open_ms=None):
+            """يغلق الصفقة ويرسل نتيجتها مرة واحدة، بنفس حقول الإغلاق المعتادة."""
+            managed = pos.get("partial_done")
+            if reason == "SL":
+                result_text = format_trail_exit(pos, exit_price) if managed else format_sl_hit(pos, exit_price)
+                if managed:
+                    pos["closed_reason"] = "SL_TRAIL"
+                elif pos.get("sl_before_reversal_lock") is not None and exit_price > pos["entry"]:
+                    pos["closed_reason"] = "PROFIT_LOCK_EXIT"
+                elif pos.get("be_done") or exit_price >= _breakeven_price(pos):
+                    pos["closed_reason"] = "BE_EXIT"
+                else:
+                    pos["closed_reason"] = "SL"
+            elif reason == "TP":
+                pos["tp_hit"] = True
+                result_text = format_tp_hit(pos, exit_price)
+                pos["closed_reason"] = "TP2" if managed else "TP1"
+            else:  # EXPIRED
+                pct_change = (exit_price - pos["entry"]) / pos["entry"] * 100
+                status = "بربح" if pct_change > 0 else ("بخسارة" if pct_change < 0 else "بدون تغيير")
+                result_text = (
+                    f"⏱️ انتهت صلاحية المراقبة (سقف زمني) — متوقفة {status}\n{symbol.replace('USDT','/USDT')}\n"
+                    f"الدخول: {pos['entry']:.6g} | الحالي: {exit_price:.6g} | مدة المراقبة: {_hours_since(pos['opened_at']):.0f}س\n"
+                    f"النسبة: {pct_change:+.2f}%"
+                )
+                pos["closed_reason"] = "EXPIRED"
+            if not silent:
+                send_telegram(result_text)
+            edit_telegram_strike(pos.get("alert_message_id"), pos.get("alert_text", ""), result_text)
+            pos["closed_at"] = closed_at
+            pos["exit_price"] = exit_price
+            pos["monitor_exit_interval"] = MONITOR_INTERVAL
+            pos["monitor_exit_source"] = source
+            if candle_open_ms is not None:
+                pos["monitor_exit_candle_open_ms"] = candle_open_ms
+            closed_now.append(pos)
 
         closed = False
-        tp = pos["tps"][0] if pos.get("tps") else None
+        expiry_ms = opened_ms + int(TIME_STOP_HOURS * 3600 * 1000) if opened_ms else None
+        prev_candle_close = None
 
+        # حلقة زمنية واحدة: كل شمعة تُحسم بالكامل قبل الانتقال إلى التي بعدها.
+        # داخل الشمعة نعتمد الترتيب المحافظ: القاع أولًا ضد الوقف القائم عند
+        # بدايتها، ثم القمة لمراحل الإدارة والهدف. الوقف الذي ترفعه قمة الشمعة
+        # لا يُفحص ضد قاعها نفسه، بل يسري من الشمعة التالية.
         for candle_open_ms, high, low, candle_close in events:
-            # SL أولًا عند تعارض TP1 وSL داخل الشمعة (محافظ دائمًا).
-            if low <= pos["sl"]:
-                exit_price = pos["sl"]
-                # بعد الجزئي الخروج عبر SL هو إغلاق العداء (Trailing/تعادل) وليس خسارة
-                # بالضرورة — نضع التسمية المناسبة للإحصائيات والرسالة.
-                managed = pos.get("partial_done")
-                pos["closed_reason"] = "SL_TRAIL" if managed else "SL"
-                result_text = format_sl_hit(pos, exit_price) if not managed else format_trail_exit(pos, exit_price)
-                if not silent:
-                    send_telegram(result_text)
-                edit_telegram_strike(pos.get("alert_message_id"), pos.get("alert_text", ""), result_text)
-                pos["closed_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(candle_open_ms / 1000))
-                pos["exit_price"] = exit_price
-                pos["monitor_exit_interval"] = MONITOR_INTERVAL
-                pos["monitor_exit_candle_open_ms"] = candle_open_ms
-                closed_now.append(pos)
+            candle_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(candle_open_ms / 1000))
+
+            # شمعة تبدأ بعد انتهاء المهلة لا تُحتسب للصفقة أصلًا.
+            if expiry_ms is not None and candle_open_ms >= expiry_ms:
+                exit_price = prev_candle_close if prev_candle_close is not None else candle_close
+                _close_position("EXPIRED", exit_price, candle_time, "monitor_candle", candle_open_ms)
                 closed = True
                 break
 
-            # TP الحالي (هدف العداء بعد الجزئي، أو TP1 لو الإدارة معطّلة)
-            if tp is not None and high >= tp:
-                pos["tp_hit"] = True
-                result_text = format_tp_hit(pos, tp)
-                if not silent:
-                    send_telegram(result_text)
-                edit_telegram_strike(pos.get("alert_message_id"), pos.get("alert_text", ""), result_text)
-                pos["closed_reason"] = "TP2" if pos.get("partial_done") else "TP1"
-                pos["closed_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(candle_open_ms / 1000))
-                pos["exit_price"] = tp
-                pos["monitor_exit_interval"] = MONITOR_INTERVAL
-                pos["monitor_exit_candle_open_ms"] = candle_open_ms
-                closed_now.append(pos)
+            # 1) الوقف القائم عند بداية الشمعة، قبل أي مرحلة قد تفعّلها قمتها.
+            sl_at_candle_start = pos["sl"]
+            if low <= sl_at_candle_start:
+                _close_position("SL", sl_at_candle_start, candle_time, "monitor_candle", candle_open_ms)
                 closed = True
                 break
+
+            # 2) مراحل الإدارة من قمة هذه الشمعة وحدها.
+            apply_trade_management(
+                pos, [(candle_open_ms, high, low, candle_close)], price,
+                notify=True, silent=silent,
+            )
+
+            # 3) الهدف القائم بعد إدارة هذه الشمعة (TP1، أو هدف العداء بعد الجزئي).
+            tp = pos["tps"][0] if pos.get("tps") else None
+            if tp is not None and high >= tp:
+                _close_position("TP", tp, candle_time, "monitor_candle", candle_open_ms)
+                closed = True
+                break
+
+            prev_candle_close = candle_close
+
+        # لا شموع مراقبة جديدة (فشل الجلب أو تأخره): السعر الحالي الطازج وحده
+        # يكفي للحسم، فلا تبقى صفقة تجاوزت وقفها مفتوحة حتى تعود الشموع.
+        # السعر المستعار من إغلاق شمعة قديمة لا يُستخدم هنا لأنه ليس حاليًا.
+        if not closed and not events and price_is_current:
+            now_text = time.strftime("%Y-%m-%d %H:%M:%S")
+            if price <= pos["sl"]:
+                _close_position("SL", price, now_text, "current_price")
+                closed = True
+            else:
+                tp = pos["tps"][0] if pos.get("tps") else None
+                if tp is not None and price >= tp:
+                    if TM_ENABLED and not pos.get("partial_done") and _pos_risk(pos) > 0:
+                        # السعر الحالي بلغ TP1 فعلًا: إغلاق جزئي وعداء كما تفعل
+                        # الشمعة، لا إغلاق كامل يغيّر الاستراتيجية.
+                        apply_trade_management(
+                            pos, [(int(time.time() * 1000), price, price, price)], price,
+                            notify=True, silent=silent,
+                        )
+                        tp = pos["tps"][0] if pos.get("tps") else None
+                    if tp is not None and price >= tp:
+                        _close_position("TP", tp, now_text, "current_price")
+                        closed = True
 
         if closed:
             continue
@@ -3494,21 +4274,10 @@ def check_open_positions(positions, price_map, monitor_map=None):
 
         hours_open = _hours_since(pos["opened_at"])
         if hours_open >= TIME_STOP_HOURS:
-            pct_change = (price - pos["entry"]) / pos["entry"] * 100
-            status = "بربح" if pct_change > 0 else ("بخسارة" if pct_change < 0 else "بدون تغيير")
-            expired_text = (
-                f"⏱️ انتهت صلاحية المراقبة (سقف زمني) — متوقفة {status}\n{symbol.replace('USDT','/USDT')}\n"
-                f"الدخول: {pos['entry']:.6g} | الحالي: {price:.6g} | مدة المراقبة: {hours_open:.0f}س\n"
-                f"النسبة: {pct_change:+.2f}%"
+            _close_position(
+                "EXPIRED", price, time.strftime("%Y-%m-%d %H:%M:%S"),
+                "current_price" if price_is_current else "monitor_candle",
             )
-            if not silent:
-                send_telegram(expired_text)
-            edit_telegram_strike(pos.get("alert_message_id"), pos.get("alert_text", ""), expired_text)
-            pos["closed_reason"] = "EXPIRED"
-            pos["closed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            pos["exit_price"] = price
-            pos["monitor_exit_interval"] = MONITOR_INTERVAL
-            closed_now.append(pos)
             continue
 
         still_open.append(pos)
@@ -3547,10 +4316,13 @@ def format_trail_exit(pos, exit_price):
 # تُطبَّق مرة واحدة فقط لكل صفقة (حقل regime_protected). لو الـ regime غير معروف (None) = لا شيء (fail-open).
 # للتعطيل: REGIME_PROTECT_ENABLED=0 | لتعطيل إغلاق الخاسرة فقط: REGIME_PROTECT_CLOSE_LOSS_R=0
 # حالات تفعيلها (مفصولة بفاصلة): REGIME_PROTECT_ON="trending_down" (الافتراضي) أو "trending_down,ranging"
-REGIME_PROTECT_ENABLED = os.environ.get("REGIME_PROTECT_ENABLED", "1") != "0"
+REGIME_PROTECT_ENABLED = _env_bool("REGIME_PROTECT_ENABLED", True)
 REGIME_PROTECT_ON = {x.strip() for x in os.environ.get("REGIME_PROTECT_ON", "trending_down").split(",") if x.strip()}
-REGIME_PROTECT_MIN_PROFIT_PCT = float(os.environ.get("REGIME_PROTECT_MIN_PROFIT_PCT", "0.4"))
-REGIME_PROTECT_CLOSE_LOSS_R = float(os.environ.get("REGIME_PROTECT_CLOSE_LOSS_R", "0.5"))
+if not REGIME_PROTECT_ON or not REGIME_PROTECT_ON.issubset({"trending_up", "ranging", "trending_down"}):
+    print(f"⚠️ REGIME_PROTECT_ON غير صالح {sorted(REGIME_PROTECT_ON)} — استُخدم الافتراضي trending_down")
+    REGIME_PROTECT_ON = {"trending_down"}
+REGIME_PROTECT_MIN_PROFIT_PCT = _env_float("REGIME_PROTECT_MIN_PROFIT_PCT", 0.4, 0, 1000)
+REGIME_PROTECT_CLOSE_LOSS_R = _env_float("REGIME_PROTECT_CLOSE_LOSS_R", 0.5, 0, 10)
 
 
 def format_regime_exit(pos, exit_price, market_regime):
@@ -3572,8 +4344,8 @@ def protect_positions_on_regime_flip(positions, market_regime, price_map):
     """يطبّق حماية الانقلاب على الصفقات المفتوحة. يرجع (الصفقات المتبقية، الصفقات المُغلقة الآن).
 
     تحسينات النسخة المطورة:
-    - تقييم الخسارة الحقيقية عبر أدنى قاع وصلته الصفقة (min_low من شموع المراقبة) وليس السعر
-      الحالي فقط — كان السعر قد يلمس 0.5R خسارة ثم يرتد بين تشغيلتين فتُفوّت الحماية تمامًا.
+    - تقييم الخسارة بالسعر الحالي فقط: قاع تاريخي قديم لصفقة تعافت لا يغلقها
+      بوصفها خاسرة وهي ليست كذلك الآن (ضرب الوقف نفسه تتكفله شموع المراقبة).
     - الصفقات التي سبق نقل SL للتعادل (be_done) لا تُغلق كخاسرة أبدًا هنا (خروجها عبر trailing).
     """
     if not REGIME_PROTECT_ENABLED or market_regime is None or market_regime not in REGIME_PROTECT_ON:
@@ -3594,14 +4366,13 @@ def protect_positions_on_regime_flip(positions, market_regime, price_map):
             continue
 
         risk = _pos_risk(pos)
-        # أسوأ سعر وصلته الصفقة فعليًا (الحالي أو أدنى قاع مسجل) — يلتقط الارتدادات
-        worst = min(price, pos.get("min_low", price))
+        # الخسارة الحالية فقط: قاع تاريخي قديم لصفقة تعافت لا يجعلها خاسرة الآن
         pct = (price - entry) / entry * 100
 
         # 1) رابحة: انقل SL إلى التعادل الصافي (الدخول + العمولة) إن كان أعلى من SL الحالي
         if pct >= REGIME_PROTECT_MIN_PROFIT_PCT:
             new_sl = entry * (1 + TRADING_FEE_PCT / 100)
-            if new_sl > sl:
+            if sl < new_sl < price:
                 pos["sl_before_regime_protect"] = sl
                 pos["sl"] = new_sl
                 pos["regime_protected"] = True
@@ -3612,10 +4383,10 @@ def protect_positions_on_regime_flip(positions, market_regime, price_map):
             still_open.append(pos)
             continue
 
-        # 2) خاسرة وصلت لنسبة R المحددة من المخاطرة (حتى لو ارتد السعر الآن): أغلقها الآن
+        # 2) خاسرة حاليًا بنسبة R المحددة من المخاطرة: أغلقها الآن
         #    (فقط لو السعر ما زال فوق SL، وإلا يتكفّل check_open_positions بإغلاقها عند SL)
         if (REGIME_PROTECT_CLOSE_LOSS_R > 0 and risk and risk > 0 and price > sl
-                and (entry - worst) >= risk * REGIME_PROTECT_CLOSE_LOSS_R):
+                and (entry - price) >= risk * REGIME_PROTECT_CLOSE_LOSS_R):
             silent = pos.get("alert_message_id") is None and pos.get("type") == "early"
             result_text = format_regime_exit(pos, price, market_regime)
             if not silent:
@@ -3672,7 +4443,7 @@ def coin_reversal_detected(symbol, interval):
             return True, "تقاطع EMA7/EMA14 هابط + إغلاقان تحت EMA20"
         return False, ""
     except Exception as e:
-        print(f"⚠️ [حارس الانعكاس] {symbol}: فشل الفحص بأمان: {e}")
+        print(f"⚠️ [حارس الانعكاس] {symbol}: فشل الفحص بأمان: {_safe_error(e)}")
         return False, ""
 
 
@@ -3708,30 +4479,16 @@ def reversal_guard(positions, price_map):
             still_open.append(pos)
             continue
 
-        pos["reversal_acted"] = True
-        pos["reversal_detected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        pos["reversal_reason"] = why
-        acted += 1
         silent = pos.get("alert_message_id") is None and pos.get("type") == "early"
+        current_sl = pos.get("sl") or 0
 
-        # أعلى ربح وصلته الصفقة فعليًا (واقعية أكثر من السعر الحالي وحده)
-        peak = pos.get("max_high", max(price, entry))
-        peak_gain_r = (peak - entry) / risk
+        def _record_action():
+            # الفرصة الوحيدة تُستهلك عند فعل فعلي فقط، لا عند مجرد الاكتشاف
+            pos["reversal_acted"] = True
+            pos["reversal_detected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            pos["reversal_reason"] = why
 
-        if peak_gain_r >= REVERSAL_PROFIT_LOCK_R:
-            # قفل نصف الربح الأعلى: SL عند منتصف مسافة الربح (لا يهبط أبدًا)
-            new_sl = max(pos.get("sl", 0), entry + (peak - entry) * 0.5)
-            if new_sl > pos.get("sl", 0):
-                pos["sl_before_reversal_lock"] = pos["sl"]
-                pos["sl"] = new_sl
-                if not silent:
-                    send_telegram(format_reversal_lock(pos, new_sl, why))
-            still_open.append(pos)
-            continue
-
-        current_loss_r = (entry - min(price, pos.get("min_low", price))) / risk
-        if 0 < current_loss_r < REVERSAL_EXIT_MAX_LOSS_R and price > pos.get("sl", 0):
-            # خسارة صغيرة + انعكاس مؤكد = خروج مبكر أفضل من انتظار SL كاملًا (-1R)
+        def _close_now():
             result_text = format_reversal_exit(pos, price, why)
             if not silent:
                 send_telegram(result_text)
@@ -3741,15 +4498,64 @@ def reversal_guard(positions, price_map):
             pos["exit_price"] = price
             pos["monitor_exit_interval"] = MONITOR_INTERVAL
             closed_now.append(pos)
+
+        # أعلى ربح وصلته الصفقة فعليًا (واقعية أكثر من السعر الحالي وحده)
+        try:
+            peak = float(pos.get("max_high", max(price, entry)))
+            if not math.isfinite(peak):
+                peak = max(price, entry)
+        except (TypeError, ValueError):
+            peak = max(price, entry)
+        peak_gain_r = (peak - entry) / risk
+
+        if peak_gain_r >= REVERSAL_PROFIT_LOCK_R:
+            # قفل نصف الربح الأعلى: SL عند منتصف مسافة الربح (لا يهبط أبدًا)
+            new_sl = max(current_sl, entry + (peak - entry) * 0.5)
+            if new_sl >= price:
+                # السعر الحالي هبط أصلًا دون وقف القفل المقترح: خروج فوري
+                # بالسعر الفعلي، لا وقف فوق السوق يُسجَّل لاحقًا بسعر وهمي
+                _record_action()
+                acted += 1
+                _close_now()
+                continue
+            if new_sl > current_sl:
+                _record_action()
+                acted += 1
+                pos["sl_before_reversal_lock"] = pos["sl"]
+                pos["sl"] = new_sl
+                if not silent:
+                    send_telegram(format_reversal_lock(pos, new_sl, why))
+            # وقف قائم أعلى أصلًا من القفل: لا فعل، فلا تُستهلك الفرصة
+            still_open.append(pos)
             continue
 
-        # بينهما (خسارة عميقة قرب SL أو ربح هامشي): SL الثابت يكفي
+        # الخسارة الحالية فقط: قاع تاريخي قديم لصفقة تعافت لا يخرجها الآن
+        current_loss_r = (entry - price) / risk
+        if 0 < current_loss_r < REVERSAL_EXIT_MAX_LOSS_R and price > current_sl:
+            # خسارة صغيرة + انعكاس مؤكد = خروج مبكر أفضل من انتظار SL كاملًا (-1R)
+            _record_action()
+            acted += 1
+            _close_now()
+            continue
+
+        # بينهما: شدّ SL للتعادل احتياطيًا لو لم يُنفَّذ بعد والسعر فوقه فعلًا
+        if not pos.get("be_done"):
+            be = _breakeven_price(pos)
+            if current_sl < be < price:
+                _record_action()
+                acted += 1
+                pos["sl_before_be"] = pos["sl"]
+                pos["sl"] = be
+                pos["be_done"] = True
+                pos["be_triggered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                if not silent:
+                    send_telegram(format_be_moved(pos, be))
+        # لا فعل ممكن الآن: تبقى الفرصة لانعكاس لاحق أخطر
         still_open.append(pos)
 
     if acted:
         print(f"🚨 حارس الانعكاس: أفعال على {acted} صفقة (قفل ربح/خروج مبكر)")
     return still_open, closed_now, acted
-
 
 def format_reversal_exit(pos, exit_price, reason_note):
     """رسالة الخروج المبكر بسبب انعكاس العملة المحلي."""
@@ -3773,7 +4579,10 @@ def format_reversal_exit(pos, exit_price, reason_note):
 
 def fetch_btc_dominance():
     r = _request_with_retry("https://api.coingecko.com/api/v3/global")
-    return r.json()["data"]["market_cap_percentage"]["btc"]
+    value = float(r.json()["data"]["market_cap_percentage"]["btc"])
+    if not math.isfinite(value) or not (0 < value < 100):
+        raise ValueError(f"قيمة هيمنة بيتكوين غير صالحة: {value}")
+    return value
 
 
 def compute_market_regime(closes, highs, lows, details=None):
@@ -4070,7 +4879,7 @@ def fetch_market_regime(tickers=None, results=None):
             labels[key] = lab
             votes[key] = _vote_from_label(lab)
         except Exception as e:
-            print(f"⚠️ regime: تعذّر حساب إطار {tf} — يُستبعد من التصويت: {e}")
+            print(f"⚠️ regime: تعذّر حساب إطار {tf} — يُستبعد من التصويت: {_safe_error(e)}")
 
     s_vote, s_info = market_structure_vote(highs, lows, closes)
     votes["structure"] = s_vote
@@ -4106,6 +4915,46 @@ def fetch_market_regime(tickers=None, results=None):
 
 # ---------------- التشغيل الرئيسي ----------------
 
+def _entry_price_stale(entry, sl, tps, current):
+    """هل سعر الدخول المحسوب من آخر شمعة مغلقة لم يعد متاحًا فعليًا؟
+    قديمٌ إن تعذّر التحقق من السعر الحالي، أو تجاوز السعر الوقف/الهدف أصلًا،
+    أو ابتعد عن الدخول بأكثر من نصف المخاطرة (0.5R) فتغيّرت نسبة العائد
+    إلى المخاطرة جوهريًا عن الخطة المعلنة."""
+    try:
+        entry, sl, current = float(entry), float(sl), float(current)
+    except (TypeError, ValueError):
+        return True
+    if not all(math.isfinite(v) and v > 0 for v in (entry, sl, current)):
+        return True
+    if sl >= entry or current <= sl:
+        return True
+    if tps:
+        try:
+            tp1 = float(tps[0])
+        except (TypeError, ValueError):
+            return True
+        if not math.isfinite(tp1) or tp1 <= entry or current >= tp1:
+            return True
+    return abs(current - entry) > 0.5 * (entry - sl)
+
+
+def _filter_fresh_by_current_price(fresh_lists, price_map):
+    """يستبعد الإشارات الجديدة التي شاخ سعر دخولها قبل التنبيه والفتح.
+    fresh_lists: قائمة (إشارات، مفتاح الدخول، مفتاح الوقف، مفتاح الأهداف)."""
+    filtered = []
+    for signals, entry_key, sl_key, tps_key in fresh_lists:
+        kept = []
+        for r in signals:
+            current = price_map.get(r.get("symbol"))
+            if _entry_price_stale(r.get(entry_key), r.get(sl_key), r.get(tps_key), current):
+                print(f"⏳ إشارة {r.get('symbol')} استُبعدت: سعر الدخول "
+                      f"{r.get(entry_key)} لم يعد متاحًا (الحالي {current})")
+                continue
+            kept.append(r)
+        filtered.append(kept)
+    return filtered
+
+
 def main():
     print(f"بدء المسح — {time.strftime('%Y-%m-%d %H:%M:%S')}")
 
@@ -4115,13 +4964,13 @@ def main():
     try:
         gist_files = _gist_get_all_files()
     except GistFetchError as e:
-        print(f"❌ فشل جلب ملفات Gist ({e}) — إيقاف هذه التشغيلة احترازيًا "
+        print(f"❌ فشل جلب ملفات Gist ({_safe_error(e)}) — إيقاف هذه التشغيلة احترازيًا "
               f"بحالة فارغة/ناقصة. سيُعاد المحاولة تلقائيًا بالتشغيلة القادمة.")
         send_admin_alert(
             f"فشل جلب ملفات Gist — تم إيقاف هذه التشغيلة احترازيًا لتفادي الكتابة "
-            f"فوق الصفقات المفتوحة بحالة فارغة.\nالتفاصيل: {e}"
+            f"فوق الصفقات المفتوحة بحالة فارغة.\nالتفاصيل: {_safe_error(e)}"
         )
-        return
+        return 1  # فشل جوهري: حالة GitHub Action حمراء لا نجاح أخضر
 
     tickers = fetch_ticker24h()
     price_map = fetch_prices_map(tickers)
@@ -4134,15 +4983,15 @@ def main():
     try:
         open_positions = load_positions(gist_files)
     except PositionsCorruptedError as e:
-        print(f"❌ ملف الصفقات المفتوحة تالف بالـGist ({e}) — إيقاف هذه التشغيلة احترازيًا "
+        print(f"❌ ملف الصفقات المفتوحة تالف بالـGist ({_safe_error(e)}) — إيقاف هذه التشغيلة احترازيًا "
               f"لتفادي الكتابة فوق الصفقات الحقيقية بحالة فارغة.")
         send_admin_alert(
             f"ملف الصفقات المفتوحة (open_positions) تالف بالـGist ولا يمكن تحليله — تم "
             f"إيقاف هذه التشغيلة احترازيًا كي لا يُكتب فوقه بحالة فارغة (فقدان نهائي "
-            f"لتتبع الصفقات المفتوحة).\nالتفاصيل: {e}\nيلزم فحص محتوى ملف "
+            f"لتتبع الصفقات المفتوحة).\nالتفاصيل: {_safe_error(e)}\nيلزم فحص محتوى ملف "
             f"{POSITIONS_GIST_FILE} يدويًا بالـGist."
         )
-        return
+        return 1  # فشل جوهري: حالة GitHub Action حمراء لا نجاح أخضر
     print(f"📋 الصفقات المفتوحة المحمّلة من Gist: {len(open_positions)}")
     if open_positions:
         missing = [p["symbol"] for p in open_positions if p["symbol"] not in price_map]
@@ -4169,7 +5018,7 @@ def main():
             paper_positions_for_monitor = paper_trading.get_open_symbols(paper_context)
         except Exception as e:
             print(f"⚠️ [محفظة وهمية] تعذّر تحميل سياقها المبكر — ستُبنى خريطة المراقبة "
-                  f"للصفقات الحقيقية فقط هذه الدورة: {e}")
+                  f"للصفقات الحقيقية فقط هذه الدورة: {_safe_error(e)}")
 
     monitor_map = {}
     positions_for_monitor = open_positions + paper_positions_for_monitor
@@ -4178,6 +5027,9 @@ def main():
         covered = sum(1 for p in open_positions if monitor_map.get(p.get("symbol")))
         print(f"📈 شموع المراقبة ({MONITOR_INTERVAL}) متوفرة لـ {covered}/{len(open_positions)} صفقة حقيقية "
               f"(+ {len(paper_positions_for_monitor)} صفقة وهمية ضُمّت لنفس الخريطة)")
+    # من هنا حتى الحفظ: تنبيهات تغيير الحالة (مراحل، إغلاقات، حمايات، إشارات
+    # جديدة) تُجمَّع ولا تُرسل، حتى ينجح حفظ الحالة فلا تتكرر عند فشله.
+    _begin_deferred_telegram_alerts()
     open_positions, closed_now = check_open_positions(open_positions, price_map, monitor_map)
     print(f"🔒 صفقات متبقية مفتوحة: {len(open_positions)} | أُغلقت الآن: {len(closed_now)}")
 
@@ -4194,7 +5046,16 @@ def main():
         market_regime = fetch_market_regime(tickers, results)
         print(f"Market Regime (BTCUSDT {INTERVAL}, model={REGIME_MODEL}): {market_regime}")
     except Exception as e:
-        print("تعذّر حساب market_regime:", e)
+        print("تعذّر حساب market_regime:", _safe_error(e))
+    # تحديث الأسعار بعد المسح الطويل: الحمايات وقرارات الإشارات الجديدة يجب
+    # أن تعمل بسعر الآن، لا بسعر بداية التشغيلة الذي قد يكون تجاوزه السوق
+    try:
+        _fresh_price_map = fetch_prices_map(fetch_ticker24h())
+        if _fresh_price_map:
+            price_map = _fresh_price_map
+    except Exception as e:
+        print(f"⚠️ تعذّر تحديث الأسعار بعد المسح — تُستخدم أسعار البداية: {_safe_error(e)}")
+
     # حماية الصفقات المفتوحة عند انقلاب السوق (تُنفَّذ هنا لأن market_regime يحتاج نتائج المسح لقياس breadth)
     open_positions, closed_by_regime = protect_positions_on_regime_flip(open_positions, market_regime, price_map)
     closed_now.extend(closed_by_regime)
@@ -4207,7 +5068,7 @@ def main():
         if reversal_count:
             print(f"🚨 حارس الانعكاس المحلي: {reversal_count} صفقة (قفل ربح أو خروج مبكر)")
     except Exception as e:
-        print(f"⚠️ حارس الانعكاس المحلي: فشل بأمان ولم يؤثر على البقية: {e}")
+        print(f"⚠️ حارس الانعكاس المحلي: فشل بأمان ولم يؤثر على البقية: {_safe_error(e)}")
 
     results = apply_adaptive_ranking(results, adaptive_model, market_regime)
     log_adaptive_rejections(results)
@@ -4218,6 +5079,8 @@ def main():
         r for r in results
         if r["score"] >= 1.5 and r["vol_confirm"] and r["atr_pct"] >= 0.08 and r["persistent"]
         and not r["ranging"] and not r["near_resistance"]
+        # لا شراء رسمي ضد فريم أعلى هابط صارم، ولا دون فحصه أصلًا
+        and r.get("htf_checked") and r.get("htf_bearish") is not True
         and meets_min_profit(r["entry"], r["tps"])
     ]
     if OFFICIAL_USE_ADAPTIVE:
@@ -4238,7 +5101,8 @@ def main():
         r for r in results
         if r.get("early_gate_score", r["score"]) < 1.5
         and r["symbol"] not in strong_symbols
-        and (r["squeeze"] or r["accumulation"])
+        and (r.get("squeeze_trend_filtered") or r["accumulation"])
+        and r.get("htf_checked") and r.get("htf_bearish") is not True
         and r.get("early_confidence") is not None
         and r.get("early_entry") is not None
         and r["atr_pct"] >= 0.08
@@ -4249,14 +5113,14 @@ def main():
 
     # إشارات انفجار (breakout) — اختراق قمة سابقة مع تأكيد حجم، مستقلة عن الإشارة الرسمية،
     # تُستبعد العملات اللي أصلاً عندها إشارة رسمية جديدة تجنبًا للتكرار.
-    # تنسيق جديد مع باقي الأنواع: (1) فلتر ATR% موحد، (2) عدم التضارب الصريح مع الفريم الأعلى
-    # (htf_aligned is False = إطار أعلى هابط ضد اختراق صاعد — رفض؛ None = لم يُفحص، نمرر).
+    # تنسيق جديد مع باقي الأنواع: (1) فلتر ATR% موحد، (2) توافق شرائي صارم مؤكد
+    # في الفريم الأعلى (htf_aligned True فقط؛ الهابط والمحايد وغير المفحوص تُرفض).
     breakout_eligible = [
         r for r in results
         if r.get("breakout_entry") is not None
         and r["symbol"] not in strong_symbols
         and r["atr_pct"] >= 0.08
-        and r.get("htf_aligned") is not False
+        and r.get("htf_aligned") is True
         and meets_min_profit(r["breakout_entry"], r["breakout_tps"])
         and adaptive_pass(r, "breakout")
     ]
@@ -4271,7 +5135,7 @@ def main():
         if r.get("experimental_entry") is not None
         and r["symbol"] not in strong_symbols
         and r["atr_pct"] >= 0.08
-        and r.get("htf_aligned") is not False
+        and r.get("htf_aligned") is True
         and meets_min_profit(r["experimental_entry"], r["experimental_tps"])
         and adaptive_pass(r, "experimental")
     ]
@@ -4317,7 +5181,20 @@ def main():
     for r in experimental_eligible:
         r["concurrent_signals"] = _concurrent_signals_for(r["symbol"], "experimental")
 
-    prev_alerted, prev_dominance = load_state(gist_files)
+    try:
+        prev_alerted, prev_dominance = load_state(gist_files)
+    except GistContentError as e:
+        # ذاكرة تنبيهات تالفة/مقتطعة: إيقاف احترازي بلا حفظ وبلا إرسال، كي لا
+        # تُكتب ذاكرة فارغة فوق الحقيقية ولا تتكرر التنبيهات. تغييرات الصفقات
+        # هذه الدورة لم تُحفظ، فتُعاد معالجتها من الحالة القديمة لاحقًا.
+        _discard_deferred_telegram_alerts()
+        print(f"❌ ذاكرة التنبيهات تالفة/غير مقروءة كاملة ({_safe_error(e)}) — "
+              f"إيقاف هذه التشغيلة احترازيًا دون حفظ أو إرسال.")
+        send_admin_alert(
+            f"ملف ذاكرة التنبيهات ({GIST_FILENAME}) تالف أو تعذّرت قراءته كاملًا — "
+            f"تم إيقاف هذه التشغيلة احترازيًا كي لا يُكتب فوقه بذاكرة فارغة ولا "
+            f"تتكرر التنبيهات. يلزم فحص الملف يدويًا بالـGist.\nالتفاصيل: {_safe_error(e)}")
+        return 1  # فشل جوهري: حالة GitHub Action حمراء لا نجاح أخضر
     # ذاكرة منفصلة للإصدار التكيفي: لا نمسح الذاكرة القديمة، لكن لا نسمح لها بمنع
     # اختبار المحرك الجديد على الرموز التي سبق إرسالها بالمحرك القديم.
     # _engine_key معرّفة على مستوى الموديول (بجانب build_alerted_keys).
@@ -4333,19 +5210,32 @@ def main():
     fresh_breakout = [r for r in fresh_breakout if not _already_open(open_positions, r["symbol"], "breakout")]
     fresh_experimental = [r for r in fresh_experimental if not _already_open(open_positions, r["symbol"], "experimental")]
 
+    # لا تنبيه ولا فتح بخطة دخول شاخ سعرها أثناء المسح
+    fresh, fresh_early, fresh_breakout, fresh_experimental = _filter_fresh_by_current_price(
+        [(fresh, "entry", "sl", "tps"),
+         (fresh_early, "early_entry", "early_sl", "early_tps"),
+         (fresh_breakout, "breakout_entry", "breakout_sl", "breakout_tps"),
+         (fresh_experimental, "experimental_entry", "experimental_sl", "experimental_tps")],
+        price_map)
+
     # محاط بـ try/except عمدًا: أي استثناء غير متوقع هنا (وليس بس فشل جلب/حفظ الـGist،
     # ده متحكّم فيه جوه paper_trading.py نفسه) لازم يتسجل باللوق بس ولا يوقف main()
     # قبل ما يوصل لـ save_all_state() بتاع البوت الحقيقي تحت — عزل كامل زي ما هو مطلوب.
+    _paper_cycle_failed = False
     if _PAPER_TRADING_AVAILABLE:
         try:
-            paper_trading.run_cycle(paper_context, price_map, monitor_map,
-                                     fresh, fresh_early, fresh_breakout, fresh_experimental)
+            _paper_ok = paper_trading.run_cycle(paper_context, price_map, monitor_map,
+                                     fresh, fresh_early, fresh_breakout, fresh_experimental,
+                                     market_regime=market_regime,
+                                     reversal_detector=coin_reversal_detected)
+            _paper_cycle_failed = _paper_ok is False
         except Exception as e:
+            _paper_cycle_failed = True
             print(f"⚠️ [محفظة وهمية] خطأ غير متوقع أثناء دورتها — تم تجاهله ولن يؤثر على "
-                  f"البوت الحقيقي: {e}")
+                  f"البوت الحقيقي: {_safe_error(e)}")
 
     # تتبّع BTC Dominance: تحذير إضافي لو تحركت بقوة منذ آخر تشغيل (إشارات العملات البديلة تصير أقل موثوقية)
-    btc_dominance = None
+    btc_dominance = prev_dominance  # فشل الجلب يبقي القراءة السابقة ولا يمحوها
     market_caution = False
     try:
         btc_dominance = fetch_btc_dominance()
@@ -4357,7 +5247,7 @@ def main():
         else:
             print(f"BTC Dominance: {btc_dominance:.2f}% (أول قراءة، لا مقارنة بعد)")
     except Exception as e:
-        print("تعذّر جلب BTC Dominance:", e)
+        print("تعذّر جلب BTC Dominance:", _safe_error(e))
 
     print(f"إشارات قوية حاليًا: {len(strong)} | جديدة (لم تُرسل قبل): {len(fresh)} | "
           f"إشارات مبكرة جديدة: {len(fresh_early)} | إشارات انفجار جديدة: {len(fresh_breakout)} | "
@@ -4365,61 +5255,122 @@ def main():
     print(f"🧪 قمع التجريبية (عملات اجتازت كل مرحلة): {funnel_summary()}")
     print(f"🧪 OI/Funding: {_DERIV_STATS} | إخفاقات المزوّدين المتتالية: {_DERIV_FAILS}")
 
+    # تجهيز نصوص تنبيهات الإشارات الجديدة دون إرسالها بعد: الإرسال مؤجل حتى
+    # ينجح حفظ الحالة، حتى لا تتكرر في الدورة التالية عند فشل الحفظ.
     for r in fresh:
         caution = market_caution and not r["symbol"].startswith("BTC")
-        alert_text = format_alert(r, caution)
-        r["_msg_id"] = send_telegram(alert_text)
-        r["_alert_text"] = alert_text
-        time.sleep(1)  # تجنب تجاوز حد تيليجرام لعدد الرسائل بالثانية
+        r["_alert_text"] = format_alert(r, caution)
+        r["_msg_id"] = None
 
     for r in fresh_early:
-        alert_text = format_early_alert(r)
-        r["_alert_text"] = alert_text
-        # إشارة بشرط واحد فقط ("احتمالية") تُسجَّل وتُتابَع (TP/SL) لكن بدون إرسال
-        # إشعار تيليجرام — الإرسال محصور بالإشارات ذات شرطين فأكثر ("مؤكدة"/"مؤكدة قوية")
-        if r.get("early_confidence") == "احتمالية":
-            r["_msg_id"] = None
-        else:
-            r["_msg_id"] = send_telegram(alert_text)
-            time.sleep(1)
+        r["_alert_text"] = format_early_alert(r)
+        r["_msg_id"] = None
 
     for r in fresh_breakout:
-        alert_text = format_breakout_alert(r)
-        r["_msg_id"] = send_telegram(alert_text)
-        r["_alert_text"] = alert_text
-        time.sleep(1)
+        r["_alert_text"] = format_breakout_alert(r)
+        r["_msg_id"] = None
 
     for r in fresh_experimental:
-        alert_text = format_experimental_alert(r)
-        r["_msg_id"] = send_telegram(alert_text)
-        r["_alert_text"] = alert_text
-        time.sleep(1)
+        r["_alert_text"] = format_experimental_alert(r)
+        r["_msg_id"] = None
 
     # تسجيل الإشارات الجديدة كصفقات مفتوحة قيد المتابعة لاحقًا (رسمية + مبكرة + انفجار + تجريبية)
+    # قبل الإرسال، حتى تُحفظ الصفقة وذاكرة التنبيه أولًا ثم يصل التنبيه.
+    _positions_before = len(open_positions)
     open_new_positions(open_positions, fresh, market_regime)
+    _created_official = open_positions[_positions_before:]
+    _positions_before = len(open_positions)
     open_new_early_positions(open_positions, fresh_early, market_regime)
+    _created_early = open_positions[_positions_before:]
+    _positions_before = len(open_positions)
     open_new_breakout_positions(open_positions, fresh_breakout, market_regime)
+    _created_breakout = open_positions[_positions_before:]
+    _positions_before = len(open_positions)
     open_new_experimental_positions(open_positions, fresh_experimental, market_regime)
+    _created_experimental = open_positions[_positions_before:]
 
-    # حفظ موحّد: ذاكرة الإشارات (رسمية + مبكرة + انفجار + تجريبية) + BTC Dominance + الصفقات المفتوحة + أرشيف الصفقات المغلقة حديثًا
-    # + إحصائيات أداء محسوبة من السجل المحدَّث (خيار 3: تتبع فقط، بدون تعديل تلقائي على منطق البوت)
-    save_all_state(
-        build_alerted_keys(strong, early_eligible, breakout_eligible, experimental_eligible),
-        btc_dominance, open_positions, closed_now, gist_files
-    )
+    # ربط كل إشارة بالصفقة التي فُتحت لها (إن فُتحت) لتسجيل معرف رسالتها فيها
+    # بعد الإرسال المؤجل. إشارة بلا خطة دخول تُرسل كما كانت دون صفقة متابعة.
+    _position_by_signal = {}
+    for _signals, _created, _entry_key in (
+            (fresh, _created_official, "entry"),
+            (fresh_early, _created_early, "early_entry"),
+            (fresh_breakout, _created_breakout, "breakout_entry"),
+            (fresh_experimental, _created_experimental, "experimental_entry")):
+        _opened_signals = [r for r in _signals if r.get(_entry_key) is not None]
+        for _signal, _position in zip(_opened_signals, _created):
+            _position_by_signal[id(_signal)] = _position
+
+    _message_id_updates = []
+
+    def _queue_signal_alert(signal):
+        position = _position_by_signal.get(id(signal))
+
+        def _record_message_id(message_id, signal=signal, position=position):
+            signal["_msg_id"] = message_id
+            if message_id is not None and position is not None:
+                position["alert_message_id"] = message_id
+                _message_id_updates.append(position)
+
+        send_telegram(signal["_alert_text"], _on_sent=_record_message_id,
+                      _pause_after=True)
+
+    for r in fresh:
+        _queue_signal_alert(r)
+    for r in fresh_early:
+        # إشارة بشرط واحد فقط ("احتمالية") تُسجَّل وتُتابَع (TP/SL) لكن بدون إرسال
+        # إشعار تيليجرام — الإرسال محصور بالإشارات ذات شرطين فأكثر ("مؤكدة"/"مؤكدة قوية")
+        if r.get("early_confidence") != "احتمالية":
+            _queue_signal_alert(r)
+    for r in fresh_breakout:
+        _queue_signal_alert(r)
+    for r in fresh_experimental:
+        _queue_signal_alert(r)
+
+    # حفظ موحّد أولًا: ذاكرة الإشارات (رسمية + مبكرة + انفجار + تجريبية) + BTC Dominance
+    # + الصفقات المفتوحة + أرشيف الصفقات المغلقة حديثًا + إحصائيات أداء محسوبة.
+    # تنبيهات تغيير الحالة لا تُرسل إلا بعد نجاح هذا الحفظ.
+    alerted_keys = build_alerted_keys(
+        strong, early_eligible, breakout_eligible, experimental_eligible)
+    save_all_state(alerted_keys, btc_dominance, open_positions, closed_now, gist_files)
+
+    if _LAST_SAVE_SUCCEEDED:
+        _flush_deferred_telegram_alerts()
+        if _message_id_updates:
+            # حفظ ثانٍ صغير لمعرفات رسائل الإشارات الجديدة فقط، بلا صفقات مغلقة
+            # جديدة حتى لا يتكرر السجل. فشله لا يكرر التنبيه (الصفقة وذاكرة
+            # التنبيه محفوظتان أصلًا) وإنما قد يمنع شطب الرسالة الأصلية لاحقًا.
+            save_all_state(alerted_keys, btc_dominance, open_positions, [], gist_files,
+                           _message_ids_only=True)
+    elif not GIST_TOKEN or not GIST_ID:
+        # لا حالة محفوظة أصلًا بهذا الإعداد: نرسل كما كان السلوك، مع التحذير
+        # الصريح أن التكرار في الدورة التالية ممكن لعدم وجود ذاكرة محفوظة.
+        print("⚠️ لا إعداد لحفظ الحالة (GIST_TOKEN/GIST_ID) — تُرسل التنبيهات "
+              "دون حفظ، وقد تتكرر في الدورة التالية.")
+        _flush_deferred_telegram_alerts()
+        print("انتهى المسح.")
+        return 1  # بلا إعداد حفظ: تشغيل ناقص يجب أن يظهر فاشلًا لا أخضر
+    else:
+        withheld = _discard_deferred_telegram_alerts()
+        if withheld:
+            print(f"⚠️ حُجبت {withheld} رسالة تنبيه لأن الحفظ فشل — ستُعاد "
+                  f"توليدها من الحالة القديمة في الدورة التالية دون تكرار.")
 
     print("انتهى المسح.")
+    if not _LAST_SAVE_SUCCEEDED:
+        return 1  # فشل الحفظ الجوهري لا يمر بحالة نجاح خضراء
+    return 1 if _paper_cycle_failed else 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main() or 0)
     except Exception as e:
-        tb = traceback.format_exc()
+        tb = _redact_secrets(traceback.format_exc())
         print(tb)
         send_admin_alert(
             f"توقف السكربت بخطأ غير متوقع أثناء التشغيل:\n"
-            f"{type(e).__name__}: {e}\n\n"
+            f"{_safe_error(e)}\n\n"
             f"آخر جزء من تتبع الخطأ:\n{tb[-600:]}"
         )
         sys.exit(1)  # يبقي حالة GitHub Action فاشلة (❌) بدل أن تظهر ناجحة رغم العطل

@@ -27,6 +27,7 @@ trade_stats.py  (نسخة موحّدة)
 """
 
 import os
+import re
 import sys
 import json
 import math
@@ -36,6 +37,63 @@ import datetime as dt
 import requests
 
 from pnl import net_pnl_pct
+
+# ---------------------------------------------------------------- تنقية الأسرار
+_SECRET_ENV_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|AUTHORIZATION|PRIVATE[_-]?KEY)", re.I)
+
+
+def _redact_secrets(value):
+    """يحجب أي سرّ معروف القيمة أو بصيغة معروفة من أي نص قبل طباعته/إرساله."""
+    text = str(value)
+    values = {os.environ.get(n) for n in ("TELEGRAM_TOKEN", "GIST_TOKEN")}
+    values |= {v for n, v in os.environ.items()
+               if v and len(v) >= 8 and _SECRET_ENV_RE.search(n)}
+    for secret in sorted((v for v in values if v and len(str(v)) >= 8),
+                         key=lambda v: len(str(v)), reverse=True):
+        text = text.replace(str(secret), "[محجوب]")
+    text = re.sub(r"(api\.telegram\.org/bot)[^/\s'\"]+", r"\1[محجوب]", text)
+    text = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[محجوب]", text)
+    text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+                  "[محجوب]", text)
+    text = re.sub(r"(?i)\b(authorization\s*[:=]\s*(?:token|bearer)?\s*)[^\s,;'\"]+",
+                  r"\1[محجوب]", text)
+    text = re.sub(r"(?i)\b((?:access_token|auth_token|api_key|apikey|token|secret|password)=)"
+                  r"[^&\s'\"]+", r"\1[محجوب]", text)
+    return text
+
+
+def _safe_error(exc):
+    return f"{type(exc).__name__}: {_redact_secrets(exc)}"
+
+
+def _env_float(name, default, minimum, maximum):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return float(default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = None
+    if val is None or not math.isfinite(val) or not (minimum <= val <= maximum):
+        print(f"⚠️ إعداد بيئة غير صالح {name} — استُخدم الافتراضي {default}")
+        return float(default)
+    return val
+
+
+def _env_int(name, default, minimum, maximum):
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return int(default)
+    try:
+        val = int(str(raw).strip(), 10)
+    except (TypeError, ValueError):
+        val = None
+    if val is None or not (minimum <= val <= maximum):
+        print(f"⚠️ إعداد بيئة غير صالح {name} — استُخدم الافتراضي {default}")
+        return int(default)
+    return val
+
 
 # ---------------------------------------------------------------- الإعدادات
 GIST_TOKEN = os.environ.get("GIST_TOKEN")
@@ -49,10 +107,12 @@ ARCHIVE_CHAIN_FILE = "archive_gists_chain.json"
 ARCHIVE_INDEX_FILE = "archive_index.json"
 OPEN_POSITIONS_GIST_FILE = "open_positions.json"
 
-TRADING_FEE_PCT = float(os.environ.get("TRADING_FEE_PCT", "0.2"))
-BREAKEVEN_BAND_PCT = float(os.environ.get("BREAKEVEN_BAND_PCT", "0.1"))
-MIN_TRADES_FOR_VERDICT = int(os.environ.get("MIN_TRADES_FOR_VERDICT", "30"))
-ALLOW_PARTIAL = os.environ.get("ALLOW_PARTIAL", "0") == "1"
+# قيم فاسدة/خارج المجال تعود للافتراضي مع تحذير، لا انهيار عند الاستيراد ولا
+# عمولة سالبة أو نطاق تعادل سالب يقلب تصنيف الربح/الخسارة بصمت.
+TRADING_FEE_PCT = _env_float("TRADING_FEE_PCT", 0.2, 0.0, 100.0)
+BREAKEVEN_BAND_PCT = _env_float("BREAKEVEN_BAND_PCT", 0.1, 0.0, 100.0)
+MIN_TRADES_FOR_VERDICT = _env_int("MIN_TRADES_FOR_VERDICT", 30, 1, 100000)
+ALLOW_PARTIAL = os.environ.get("ALLOW_PARTIAL", "0").strip() == "1"
 
 PNL_KEYS = ("net_pnl_pct", "pnl_pct", "profit_pct", "net_profit_pct",
             "realized_pnl_pct", "result_pct", "pnl_percent", "profit_percent")
@@ -67,6 +127,23 @@ TYPES = [
 ]
 TYPE_KEYS = {k for k, _ in TYPES}
 TYPE_SHORT = {"official": "رسمية", "early": "مبكرة", "breakout": "انفجار", "experimental": "تجريبية"}
+
+# أسباب الإغلاق كما يكتبها قلب البوت المصحح (scanner.py/paper_trading.py) بترجمتها؛
+# سبب غير معروف يُعرض كما هو (لا يُخفى ولا يُخمَّن).
+CLOSED_REASON_AR = {
+    "TP": "تحقق الهدف", "TP1": "تحقق الهدف TP1", "TP2": "تحقق الهدف الممتد TP2 (العداء)",
+    "SL": "ضرب وقف الخسارة", "SL_TRAIL": "خروج العداء (وقف متحرك)",
+    "BE_EXIT": "إغلاق عند التعادل", "PROFIT_LOCK_EXIT": "إغلاق عند وقف قفل الربح",
+    "EXPIRED": "انتهت صلاحية المراقبة (سقف زمني)",
+    "REGIME_EXIT": "خروج احترازي — انقلاب السوق",
+    "REVERSAL_EXIT": "خروج مبكر — انعكاس عملة الصفقة",
+}
+
+
+def closed_reason_ar(reason):
+    if not isinstance(reason, str) or not reason:
+        return "غير مسجّل"
+    return CLOSED_REASON_AR.get(reason, reason)
 
 # الأنواع التي تُحسب لها الأعلام الخام (squeeze/accumulation/...) وتفصيل "بدون مؤشر إضافي"
 RAW_TYPES = ("official", "early")
@@ -127,24 +204,73 @@ def _headers():
     return {"Authorization": f"token {GIST_TOKEN}", "Accept": "application/vnd.github+json"}
 
 
+class DataError(RuntimeError):
+    """بيانات مصدر تالفة/ناقصة: التقرير يتوقف بدل أرقام صامتة خاطئة."""
+
+
 def _fetch_gist_files(gist_id):
-    r = requests.get(f"https://api.github.com/gists/{gist_id}", headers=_headers(), timeout=30)
-    r.raise_for_status()
-    return r.json().get("files", {})
+    try:
+        r = requests.get(f"https://api.github.com/gists/{gist_id}",
+                         headers=_headers(), timeout=30)
+        r.raise_for_status()
+        files = r.json().get("files", {})
+    except Exception as e:
+        raise DataError(f"تعذّر جلب Gist {_short_id(gist_id)}: {_safe_error(e)}") from e
+    if not isinstance(files, dict):
+        raise DataError(f"رد Gist {_short_id(gist_id)} بلا قاموس ملفات صالح")
+    return files
+
+
+def _short_id(gist_id):
+    gid = str(gist_id or "")
+    return f"{gid[:8]}…" if len(gid) > 8 else gid
+
+
+def _read_file_text(file_entry, filename):
+    """المحتوى الكامل لملف Gist: المقتطع/الناقص عن الحجم المعلن يُجلب من raw_url،
+    وأي تعذّر يرفع DataError — لا محتوى جزئي ولا فارغ يُعامل كأنه «لا صفقات»."""
+    if not isinstance(file_entry, dict):
+        raise DataError(f"{filename}: بيانات الملف غير صالحة")
+    content = file_entry.get("content")
+    size = file_entry.get("size")
+    size = size if isinstance(size, (int, float)) and not isinstance(size, bool) and size >= 0 else 0
+    if not file_entry.get("truncated") and isinstance(content, str):
+        if size == 0 or len(content.encode("utf-8")) >= size:
+            return content
+    if not file_entry.get("truncated") and content is None and size == 0:
+        return ""
+    raw_url = file_entry.get("raw_url")
+    if not isinstance(raw_url, str) or not raw_url.startswith("https://"):
+        raise DataError(f"{filename}: المحتوى مقتطع/غير صالح ولا يوجد raw_url آمن")
+    try:
+        rr = requests.get(raw_url, headers=_headers(), timeout=30)
+        rr.raise_for_status()
+        rr.encoding = "utf-8"
+        text = rr.text
+    except Exception as e:
+        raise DataError(f"{filename}: فشلت القراءة الكاملة من raw_url: {_safe_error(e)}") from e
+    if size and len(text.encode("utf-8")) < size:
+        raise DataError(f"{filename}: المحتوى المجلوب أقصر من الحجم المعلن")
+    return text
 
 
 def _read_json_file(file_entry, filename):
-    """يقرأ ملف JSON من Gist، ويجلب النسخة الكاملة من raw_url لو كان مبتورًا."""
-    content = file_entry.get("content")
-    if file_entry.get("truncated") or content is None:
-        raw_url = file_entry.get("raw_url")
-        try:
-            rr = requests.get(raw_url, headers=_headers(), timeout=30)
-            rr.raise_for_status()
-            content = rr.text
-        except Exception as e:
-            raise RuntimeError(f"تعذّر جلب المحتوى الكامل لـ {filename}: {e}") from e
-    return json.loads(content or "[]")
+    text = _read_file_text(file_entry, filename)
+    if not text.strip():
+        raise DataError(f"{filename}: الملف موجود لكنه فارغ — لن يُعامل كأنه غير موجود")
+    try:
+        return json.loads(text)
+    except Exception as e:
+        raise DataError(f"{filename}: محتوى JSON تالف: {_safe_error(e)}") from e
+
+
+def _read_trade_list(file_entry, filename):
+    data = _read_json_file(file_entry, filename)
+    if not isinstance(data, list):
+        raise DataError(f"{filename}: المحتوى ليس قائمة صفقات")
+    if any(not isinstance(t, dict) for t in data):
+        raise DataError(f"{filename}: عناصر القائمة ليست صفقات صالحة")
+    return data
 
 
 def _archive_names(files):
@@ -152,104 +278,143 @@ def _archive_names(files):
 
 
 def _find_archive_gist_ids(main_files):
-    ids = []
+    """يرجع (المعرفات مرتبة بلا تكرار، المشاكل). سلسلة/فهرس موجود لكن تالف مشكلة
+    صريحة لا تُبتلع: ابتلاعها يعني أرشيفًا مفقودًا وأرقامًا منحازة بصمت."""
+    ids, problems = [], []
     if ARCHIVE_CHAIN_FILE in main_files:
         try:
             chain = _read_json_file(main_files[ARCHIVE_CHAIN_FILE], ARCHIVE_CHAIN_FILE)
-            if isinstance(chain, list):
-                ids.extend(str(x) for x in chain if x)
+            if not isinstance(chain, list) or any(
+                    not isinstance(x, str) or not x for x in chain):
+                raise DataError(f"{ARCHIVE_CHAIN_FILE}: ليس قائمة معرفات صالحة")
+            ids.extend(chain)
         except Exception as e:
-            print(f"⚠️ تعذّر تحليل {ARCHIVE_CHAIN_FILE}: {e}")
+            problems.append(_safe_error(e) if not isinstance(e, DataError) else str(e))
     if ARCHIVE_INDEX_FILE in main_files:
         try:
             index = _read_json_file(main_files[ARCHIVE_INDEX_FILE], ARCHIVE_INDEX_FILE)
-            if isinstance(index, dict):
-                ids.extend(str(k) for k in index.keys() if str(k) not in ids)
-        except Exception:
-            pass
+            if not isinstance(index, dict):
+                raise DataError(f"{ARCHIVE_INDEX_FILE}: ليس قاموسًا")
+            ids.extend(str(k) for k in index.keys() if k)
+        except Exception as e:
+            problems.append(_safe_error(e) if not isinstance(e, DataError) else str(e))
     seen, ordered = set(), []
     for gid in ids:
         if gid not in seen:
             seen.add(gid)
             ordered.append(gid)
-    return ordered
+    return ordered, problems
+
+
+def _trade_key(t):
+    trade_id = t.get("trade_id")
+    if isinstance(trade_id, str) and trade_id:
+        return ("id", trade_id)
+    return ("fp", json.dumps(t, sort_keys=True, ensure_ascii=False, default=str))
+
+
+def _richness(t):
+    return sum(1 for v in t.values() if v is not None and v != "")
 
 
 def _dedupe(trades):
-    seen, out = set(), []
+    """لا احتساب مزدوج بين النشط والأرشيف: الهوية trade_id الثابت إن وُجد، وإلا
+    بصمة المحتوى الكاملة للقديم بلا معرف. عند تكرار المعرف تُبقى النسخة الأغنى
+    بالحقول (قد تحمل وسم تعديل بأثر رجعي)، وعند التعادل الأخيرة (النشط يُقرأ أخيرًا)."""
+    pos, out = {}, []
     for t in trades:
-        try:
-            key = json.dumps(t, sort_keys=True, ensure_ascii=False)
-        except Exception:
-            out.append(t)
+        key = _trade_key(t)
+        if key in pos:
+            idx = pos[key]
+            if _richness(t) >= _richness(out[idx]):
+                out[idx] = t
             continue
-        if key in seen:
-            continue
-        seen.add(key)
+        pos[key] = len(out)
         out.append(t)
     return out, len(trades) - len(out)
 
 
 def load_closed_trades():
-    """السجل النشط + كل ملفات الأرشيف (في الـ Gist الرئيسي وفي Gists الأرشيف المنفصلة)،
-    كلها في لقطة واحدة، مع حذف التكرار التام."""
+    """السجل النشط + كل ملفات الأرشيف في لقطة واحدة من الـGist الرئيسي.
+    يرجع (الصفقات، ملاحظات، عدد المفتوحة من اللقطة نفسها أو None إن تعذّر معرفته).
+    أي جزء تالف/مفقود يوقف التقرير إلا مع ALLOW_PARTIAL=1 فيُصرَّح بالنقص."""
     if not GIST_TOKEN or not GIST_ID:
-        sys.exit("❌ GIST_TOKEN أو GIST_ID غير موجودين في متغيرات البيئة.")
+        raise DataError("GIST_TOKEN أو GIST_ID غير موجودين في متغيرات البيئة.")
 
     main_files = _fetch_gist_files(GIST_ID)
     if CLOSED_GIST_FILE not in main_files:
-        sys.exit(f"لم يتم العثور على '{CLOSED_GIST_FILE}' داخل الـ Gist. "
-                 f"الملفات المتوفرة: {list(main_files.keys())[:20]}")
+        raise DataError(f"لم يتم العثور على '{CLOSED_GIST_FILE}' داخل الـ Gist. "
+                        f"الملفات المتوفرة: {sorted(main_files.keys())[:20]}")
 
     all_trades, problems, notes = [], [], []
 
     for name in _archive_names(main_files):
-        part = _read_json_file(main_files[name], name)
+        try:
+            part = _read_trade_list(main_files[name], name)
+        except Exception as e:
+            problems.append(str(e) if isinstance(e, DataError) else _safe_error(e))
+            continue
         notes.append(f"[الرئيسي] {name}: {len(part)} صفقة")
         all_trades.extend(part)
 
-    archive_ids = _find_archive_gist_ids(main_files)
+    archive_ids, chain_problems = _find_archive_gist_ids(main_files)
+    problems.extend(chain_problems)
     notes.append(f"عدد Gists الأرشيف في السلسلة: {len(archive_ids)}")
     for aid in archive_ids:
         if aid == GIST_ID:
             continue
         try:
             files = _fetch_gist_files(aid)
+            names = _archive_names(files)
+            if not names:
+                raise DataError(f"Gist أرشيف {_short_id(aid)} بلا أي ملف أرشيف")
             count = 0
-            for name in _archive_names(files):
-                part = _read_json_file(files[name], name)
+            for name in names:
+                part = _read_trade_list(files[name], name)
                 count += len(part)
                 all_trades.extend(part)
-            notes.append(f"[أرشيف {aid[:8]}…] {count} صفقة")
+            notes.append(f"[أرشيف {_short_id(aid)}] {count} صفقة")
         except Exception as e:
-            problems.append(f"Gist أرشيف {aid}: {e}")
+            problems.append(str(e) if isinstance(e, DataError) else _safe_error(e))
 
-    if problems:
-        msg = "⚠️ فشل جلب جزء من الأرشيف:\n   - " + "\n   - ".join(problems)
-        if ALLOW_PARTIAL:
-            print(msg + "\n   (ALLOW_PARTIAL=1 → سيكمل بنتائج ناقصة)")
-            notes.append("⚠️ النتائج ناقصة بسبب فشل جلب بعض الأرشيف")
-        else:
-            sys.exit(msg + "\nتوقّف لتجنّب تقرير مضلّل. أعد المحاولة أو ضع ALLOW_PARTIAL=1.")
-
-    active = _read_json_file(main_files[CLOSED_GIST_FILE], CLOSED_GIST_FILE)
+    # النشط والمفتوحة من اللقطة نفسها: لا إعادة جلب قد ترى حالة أحدث/أقدم.
+    active = _read_trade_list(main_files[CLOSED_GIST_FILE], CLOSED_GIST_FILE)
     notes.append(f"{CLOSED_GIST_FILE} (النشط): {len(active)} صفقة")
     all_trades.extend(active)
 
+    open_count = None
+    if OPEN_POSITIONS_GIST_FILE in main_files:
+        try:
+            open_count = len(_read_trade_list(
+                main_files[OPEN_POSITIONS_GIST_FILE], OPEN_POSITIONS_GIST_FILE))
+        except Exception as e:
+            problems.append(str(e) if isinstance(e, DataError) else _safe_error(e))
+    else:
+        notes.append(f"{OPEN_POSITIONS_GIST_FILE} غير موجود — عدد المفتوحة غير معروف")
+
+    if problems:
+        msg = "⚠️ فشل جلب/قراءة جزء من البيانات:\n   - " + "\n   - ".join(problems)
+        if ALLOW_PARTIAL:
+            print(msg + "\n   (ALLOW_PARTIAL=1 → سيكمل بنتائج ناقصة مصرَّح بها)")
+            notes.append("⚠️ النتائج ناقصة بسبب فشل قراءة بعض البيانات")
+        else:
+            raise DataError(msg + "\nتوقّف لتجنّب تقرير مضلّل. أعد المحاولة أو ضع ALLOW_PARTIAL=1.")
+
     all_trades, removed = _dedupe(all_trades)
     if removed:
-        notes.append(f"تم حذف {removed} سجل مكرر تمامًا")
-    return all_trades, notes
+        notes.append(f"تم حذف {removed} سجل مكرر (بهوية trade_id أو تطابق تام)")
+    return all_trades, notes, open_count
 
 
 def load_open_positions():
+    """للتوافق فقط؛ main يستخدم عدد المفتوحة من لقطة load_closed_trades نفسها."""
     try:
         files = _fetch_gist_files(GIST_ID)
         if OPEN_POSITIONS_GIST_FILE not in files:
             return []
-        return _read_json_file(files[OPEN_POSITIONS_GIST_FILE], OPEN_POSITIONS_GIST_FILE)
+        return _read_trade_list(files[OPEN_POSITIONS_GIST_FILE], OPEN_POSITIONS_GIST_FILE)
     except Exception as e:
-        print(f"⚠️ تعذّر جلب الصفقات المفتوحة حاليًا: {e}")
+        print(f"⚠️ تعذّر جلب الصفقات المفتوحة حاليًا: {_safe_error(e)}")
         return []
 
 
@@ -258,26 +423,42 @@ def _num(v):
     if v is None or isinstance(v, bool):
         return None
     try:
-        return float(v)
+        val = float(v)
     except (TypeError, ValueError):
         return None
+    return val if math.isfinite(val) else None
+
+
+def _partial_valid(trade):
+    """جزئي منفّذ فعلًا يحتاج سعرًا صالحًا ونسبة في (0,1)؛ غير ذلك النتيجة
+    مجهولة (None) لا رقمًا محسوبًا بتجاهل الجزئي أو بافتراض نسبة."""
+    if not trade.get("partial_done"):
+        return True
+    pe = _num(trade.get("partial_exit_price"))
+    ratio = _num(trade.get("partial_ratio"))
+    return bool(pe and pe > 0 and ratio is not None and 0 < ratio < 1)
 
 
 def get_pnl(trade):
-    """الربح/الخسارة الصافية% للصفقة: أول حقل جاهز من PNL_KEYS، وإلا يُحسب من سعر الدخول
-    والخروج ناقص الرسوم. يرجع (القيمة، الطريقة) أو (None, None)."""
+    """الصافي% مرجّحًا بالجزئي وناقص العمولة مرة واحدة. الحساب من الدخول/الخروج
+    (عبر pnl.net_pnl_pct) هو المرجع لأنه متسق مع العمولة الحالية ويدمج الجزئي؛
+    الحقول الجاهزة احتياط أخير فقط (قد تكون قديمة أو قبل الجزئي أو بعمولة أخرى).
+    افتراض واجهة pnl.py الحالية: net_pnl_pct(trade, fee) يرجع None عند تعذّر
+    الحساب ويدمج partial_exit_price/partial_ratio — ونتحقق من الجزئي قبل ندائه
+    لأن نسخته الحالية تتجاهل جزئيًا بسعر فاسد وتفترض نسبة 0.5 عند غيابها."""
+    if not isinstance(trade, dict) or not _partial_valid(trade):
+        return None, None
+    p = net_pnl_pct(trade, TRADING_FEE_PCT)
+    if p is not None and math.isfinite(p):
+        return p, "computed"
+    entry = next((v for v in (_num(trade.get(k)) for k in ENTRY_KEYS) if v), None)
+    exit_ = next((v for v in (_num(trade.get(k)) for k in EXIT_KEYS) if v), None)
+    if entry and exit_ and entry > 0 and exit_ > 0 and not trade.get("partial_done"):
+        return (exit_ / entry - 1) * 100 - TRADING_FEE_PCT, "computed"
     for key in PNL_KEYS:
         val = _num(trade.get(key))
         if val is not None:
             return val, f"field:{key}"
-    # الحساب الموحّد (يدمج الإغلاق الجزئي إن وُجد) — انظر pnl.py
-    p = net_pnl_pct(trade, TRADING_FEE_PCT)
-    if p is not None:
-        return p, "computed"
-    entry = next((v for v in (_num(trade.get(k)) for k in ENTRY_KEYS) if v), None)
-    exit_ = next((v for v in (_num(trade.get(k)) for k in EXIT_KEYS) if v), None)
-    if entry and exit_ and entry > 0 and exit_ > 0:
-        return (exit_ / entry - 1) * 100 - TRADING_FEE_PCT, "computed"
     return None, None
 
 
@@ -294,6 +475,19 @@ def classify(trade):
     if p < -BREAKEVEN_BAND_PCT:
         return "loss"
     return "flat"
+
+
+def _t_crit_975(df):
+    """قيمة t الحرجة 97.5% تقريبًا (أدق من 1.96 الثابتة للعيّنات الصغيرة)."""
+    if df < 1:
+        return 0.0
+    table = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447,
+             7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 12: 2.179, 15: 2.131,
+             20: 2.086, 25: 2.060, 30: 2.042, 40: 2.021, 60: 2.000, 120: 1.980}
+    if df in table:
+        return table[df]
+    lower = max(k for k in table if k < df) if df < 120 else 120
+    return table[lower] if df < 120 else 1.96
 
 
 def analyze(group):
@@ -320,8 +514,10 @@ def analyze(group):
     sd = statistics.stdev(pnls) if n >= 2 else 0.0
     se = sd / math.sqrt(n) if n >= 2 else 0.0
 
-    gross_win = sum(wins)
-    gross_loss = abs(sum(losses))
+    # PF على كل الموجب مقابل كل السالب، لا على ما تجاوز نطاق التعادل فقط:
+    # استبعاد صفقات التعادل الصغيرة الموجبة/السالبة كان ينفخ PF أو يصغّره.
+    gross_win = sum(p for p in pnls if p > 0)
+    gross_loss = abs(sum(p for p in pnls if p < 0))
     pf = (gross_win / gross_loss) if gross_loss > 0 else None
     be_wr = (abs(avg_loss) / (avg_win + abs(avg_loss)) * 100) if (wins and losses) else None
 
@@ -331,7 +527,7 @@ def analyze(group):
         "win_rate": len(wins) / n * 100,
         "be_wr": be_wr,
         "mean": mean, "total_pnl": sum(pnls),
-        "lo": mean - 1.96 * se, "hi": mean + 1.96 * se,
+        "lo": mean - _t_crit_975(n - 1) * se, "hi": mean + _t_crit_975(n - 1) * se,
         "pf": pf,
     })
     return res
@@ -340,7 +536,7 @@ def analyze(group):
 def verdict(r):
     n, mean = r["n"], r["mean"]
     if n < MIN_TRADES_FOR_VERDICT:
-        lean = "إيجابي" if mean > 0 else "سلبي"
+        lean = "إيجابي" if mean > 0 else ("سلبي" if mean < 0 else "محايد (صفر)")
         return f"⚪ عيّنة صغيرة ({n}/{MIN_TRADES_FOR_VERDICT}) — لا حكم بعد، الاتجاه الأولي {lean}"
     if r["lo"] > 0:
         return "🟢 إيجابي (بثقة تقريبية 95%)"
@@ -353,9 +549,14 @@ def bot_status(r):
     """وضعية البوت من Profit Factor: (أيقونة، اسم)."""
     pf = r.get("pf")
     if pf is None:
-        return ("🟢🟢", "ممتاز (بدون خسائر)") if r.get("wins") else ("⚪", "لا بيانات كافية")
+        # لا أي نتيجة سالبة: ممتاز فقط إن وُجد ربح فعلي، وإلا تعادل/لا بيانات.
+        if r.get("total_pnl", 0) > 1e-9:
+            return "🟢🟢", "ممتاز (بدون خسائر)"
+        return ("⚪", "تعادل (بلا ربح أو خسارة)") if r.get("n") else ("⚪", "لا بيانات كافية")
     if pf < 1:
         return "🔴", "خاسر"
+    if pf == 1:
+        return "⚪", "تعادل"
     if pf < 1.3:
         return "🟡", "رابح ضعيف"
     if pf <= 2:
@@ -364,7 +565,9 @@ def bot_status(r):
 
 
 def pf_text(r):
-    return f"PF {r['pf']:.2f}" if r.get("pf") is not None else "PF ∞"
+    if r.get("pf") is not None:
+        return f"PF {r['pf']:.2f}"
+    return "PF ∞" if r.get("total_pnl", 0) > 1e-9 else "PF —"
 
 
 def status_line(r):
@@ -411,7 +614,8 @@ def group_line(label, subset):
     if r["n"] == 0:
         return None
     if r["n"] < MIN_TRADES_FOR_VERDICT:
-        return f"{label}: {r['n']} ⚪ عيّنة صغيرة (رابحة {r['wins']} / خاسرة {r['losses']})"
+        return (f"{label}: {r['n']} ⚪ عيّنة صغيرة (رابحة {r['wins']} / "
+                f"خاسرة {r['losses']} / تعادل {r['flat']})")
     if r["lo"] > 0:
         icon = "🟢"
     elif r["hi"] < 0:
@@ -422,6 +626,8 @@ def group_line(label, subset):
 
 
 def base_state_label(key, value):
+    if isinstance(value, bool) and key in ("rsi_state", "bb_state"):
+        return "غير معروف"
     if key == "rsi_state":
         return {1: "تشبع بيعي (RSI<35)", -1: "تشبع شرائي (RSI>65)", 0: "محايد"}.get(value, "غير معروف")
     if key == "bb_state":
@@ -495,7 +701,7 @@ def details_lines(ttype, group):
             no_factor = 0
             for t in group:
                 f = t.get("factors")
-                if not f:
+                if not isinstance(f, list) or not f or not all(isinstance(x, str) for x in f):
                     no_factor += 1
                     continue
                 n = len(f)
@@ -510,10 +716,32 @@ def details_lines(ttype, group):
             if no_factor:
                 out.append(f"(ملاحظة: {no_factor} صفقة مبكرة أقدم من إضافة حقل factors فاستُبعدت من هذا التفصيل فقط)")
 
+        # حالة الإطار الأعلى بالحقول الجديدة: فئات متنافية، والخطأ/التناقض يُعرض
+        # ولا يُحسب توافقًا. الصفقات القديمة بلا الحقول تقع في «غير مسجّلة».
+        htf_lists = {"صاعد": [], "هابط": [], "محايد": [], "خطأ فحص": [],
+                     "بيانات متناقضة": [], "غير مسجّلة": []}
+        for t in group:
+            bull, bear, err = t.get("htf_bullish"), t.get("htf_bearish"), t.get("htf_error")
+            if err:
+                htf_lists["خطأ فحص"].append(t)
+            elif bull is True and bear is True:
+                htf_lists["بيانات متناقضة"].append(t)
+            elif bull is True:
+                htf_lists["صاعد"].append(t)
+            elif bear is True:
+                htf_lists["هابط"].append(t)
+            elif bull is False and bear is False:
+                htf_lists["محايد"].append(t)
+            else:
+                htf_lists["غير مسجّلة"].append(t)
+        if any(htf_lists[k] for k in ("صاعد", "هابط", "محايد", "خطأ فحص", "بيانات متناقضة")):
+            out += _section("حسب حالة الإطار الأعلى (HTF)",
+                            [group_line(k, v) for k, v in htf_lists.items() if v])
+
     elif ttype == "breakout":
         lists = {k: [] for k in BREAKOUT_FACTOR_KEYS}
         for t in group:
-            det = t.get("breakout_details") or {}
+            det = t.get("breakout_details") if isinstance(t.get("breakout_details"), dict) else {}
             for k in BREAKOUT_FACTOR_KEYS:
                 if det.get(k) is True:
                     lists[k].append(t)
@@ -523,7 +751,7 @@ def details_lines(ttype, group):
     elif ttype == "experimental":
         lists = {k: [] for k in EXPERIMENTAL_FACTOR_KEYS}
         for t in group:
-            det = t.get("experimental_details") or {}
+            det = t.get("experimental_details") if isinstance(t.get("experimental_details"), dict) else {}
             for k in EXPERIMENTAL_FACTOR_KEYS:
                 if det.get(k) is True:
                     lists[k].append(t)
@@ -537,7 +765,8 @@ def duration_hours(trade):
     try:
         t0 = dt.datetime.strptime(trade["opened_at"], "%Y-%m-%d %H:%M:%S")
         t1 = dt.datetime.strptime(trade["closed_at"], "%Y-%m-%d %H:%M:%S")
-        return (t1 - t0).total_seconds() / 3600
+        hours = (t1 - t0).total_seconds() / 3600
+        return hours if hours >= 0 else None
     except Exception:
         return None
 
@@ -550,16 +779,16 @@ def per_trade_line(t):
     pnl, _ = get_pnl(t)
     dur = duration_hours(t)
     if ttype == "breakout":
-        det = t.get("breakout_details") or {}
+        det = t.get("breakout_details") if isinstance(t.get("breakout_details"), dict) else {}
         names = [BREAKOUT_FACTOR_LABELS[k] for k in BREAKOUT_FACTOR_KEYS if det.get(k) is True]
     elif ttype == "experimental":
-        det = t.get("experimental_details") or {}
+        det = t.get("experimental_details") if isinstance(t.get("experimental_details"), dict) else {}
         names = [EXPERIMENTAL_FACTOR_LABELS[k] for k in EXPERIMENTAL_FACTOR_KEYS if det.get(k) is True]
     else:
         names = [INDICATOR_LABELS[k] for k in INDICATOR_KEYS if t.get(k) is True] or ["بدون مؤشر إضافي"]
     outcome_ar = {"win": "✅ ربح", "loss": "❌ خسارة", "flat": "⚪ تعادل"}[outcome]
     return (f"{t.get('symbol', '?')} | نوع: {TYPE_SHORT.get(ttype, ttype)} | score: {t.get('score', '?')} | "
-            f"{outcome_ar} | عائد: {pnl:+.2f}% | إغلاق: {t.get('closed_reason', '?')}"
+            f"{outcome_ar} | عائد: {pnl:+.2f}% | إغلاق: {closed_reason_ar(t.get('closed_reason'))}"
             f"{' | جزئي ✔' if t.get('partial_done') else ''} | "
             f"مدة: {'%.0fس' % dur if dur is not None else '—'} | "
             f"المؤشرات: {'، '.join(names) if names else 'بدون عوامل مسجّلة'}")
@@ -578,13 +807,16 @@ def diagnostics_report(trades):
         for t in grp:
             k = t.get("closed_reason", "?")
             by.setdefault(k, []).append(get_pnl(t)[0])
-        parts = [f"{k} {len(v)} (متوسط {sum(v) / len(v):+.2f}%)" for k, v in sorted(by.items(), key=lambda kv: -len(kv[1]))]
+        parts = [f"{closed_reason_ar(k)} {len(v)} (متوسط {sum(v) / len(v):+.2f}%)" for k, v in sorted(by.items(), key=lambda kv: -len(kv[1]))]
         print(f"{label} ({len(grp)}): " + " | ".join(parts))
+
+    backfilled = [t for t in valid if t.get("market_regime_backfilled") is True]
+    print(f"صفقات موسومة معدّلة بأثر رجعي (market_regime_backfilled): {len(backfilled)} من {len(valid)}")
 
     partial = [t for t in valid if t.get("partial_done")]
     print(f"\nصفقات دخلها الإغلاق الجزئي: {len(partial)} من {len(valid)}")
     for t in partial[:10]:
-        print(f"  {t.get('symbol')} | {t.get('type')} | إغلاق {t.get('closed_reason')} | صافي مدمج {get_pnl(t)[0]:+.2f}%")
+        print(f"  {t.get('symbol')} | {t.get('type')} | إغلاق {closed_reason_ar(t.get('closed_reason'))} | صافي مدمج {get_pnl(t)[0]:+.2f}%")
 
     print("\n— أكبر 8 خسائر —")
     for t in sorted(valid, key=lambda x: get_pnl(x)[0])[:8]:
@@ -597,7 +829,7 @@ def diagnostics_report(trades):
         r_mult = f"{pnl / risk_pct:+.1f}R" if risk_pct else "?"
         print(f"{t.get('symbol')} | {t.get('type')} | صافي {pnl:+.2f}% ({r_mult}) | "
               f"مخاطرة أصلية {('%.2f%%' % risk_pct) if risk_pct else '?'} | "
-              f"إغلاق {t.get('closed_reason')} | مدة {('%.0fس' % duration_hours(t)) if duration_hours(t) is not None else '—'} | "
+              f"إغلاق {closed_reason_ar(t.get('closed_reason'))} | مدة {('%.0fس' % duration_hours(t)) if duration_hours(t) is not None else '—'} | "
               f"regime {t.get('market_regime', '—')} | be_done {t.get('be_done')} | "
               f"دخول {t.get('entry')} → خروج {t.get('exit_price')}")
 
@@ -610,16 +842,25 @@ def build_messages(trades, open_count=None):
     print("   أنواع مستبعدة:", {str(t.get('type')) for t in skipped})
     if not valid:
         msg = "لا توجد صفقات مغلقة بعد في السجل."
-        if open_count is not None:
-            msg += f"\n🔄 مفتوحة حاليًا: {open_count} صفقة"
+        if skipped:
+            msg += f"\n⚠️ {len(skipped)} سجل مستبعد لنوع غير معروف (لم يدخل أي رقم)"
+        msg += (f"\n🔄 مفتوحة حاليًا: {open_count} صفقة" if open_count is not None
+                else "\n🔄 عدد المفتوحة غير معروف")
         return [msg], []
 
     all_lines, all_r = overall_block("📊 الكل", valid)
 
     # --- رأس التقرير ---
+    backfilled = sum(1 for t in valid if t.get("market_regime_backfilled") is True)
     head = ["📊 تقرير الصفقات الموحّد",
-            f"المغلقة: {len(valid)}" + (f" | 🔄 المفتوحة: {open_count}" if open_count is not None else ""),
-            f"الرسوم المحسوبة: {TRADING_FEE_PCT}% لكل صفقة"]
+            f"المغلقة: {len(valid)}" + (f" | 🔄 المفتوحة: {open_count}" if open_count is not None
+                                        else " | 🔄 المفتوحة: غير معروف"),
+            f"الرسوم المحسوبة: {TRADING_FEE_PCT}% لكل صفقة (مرة واحدة، والجزئي مرجّح بنسبته)"]
+    if skipped:
+        head.append(f"⚠️ {len(skipped)} سجل مستبعد لنوع غير معروف — لم يدخل أي رقم أعلاه")
+    if backfilled:
+        head.append(f"ملاحظة: {backfilled} صفقة موسومة معدّلة بأثر رجعي "
+                    f"(market_regime_backfilled) — محسوبة كغيرها ومميَّزة بالوسم فقط")
     if all_r["n"]:
         icon, name = bot_status(all_r)
         head += ["", f"🤖 وضعية البوت العامة: {icon} {name} ({pf_text(all_r)})"]
@@ -669,7 +910,13 @@ def _split_message(text, limit=3800):
     if len(text) <= limit:
         return [text]
     parts, cur = [], ""
+    lines = []
     for line in text.split("\n"):
+        while len(line) > limit:
+            lines.append(line[:limit])
+            line = line[limit:]
+        lines.append(line)
+    for line in lines:
         if cur and len(cur) + len(line) + 1 > limit:
             parts.append(cur)
             cur = line
@@ -681,21 +928,28 @@ def _split_message(text, limit=3800):
 
 
 def send_telegram(messages):
+    """يرجع عدد الأجزاء الفاشلة؛ الفشل لا يُبتلع برمز خروج صفري."""
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        return
+        print("ℹ️ تيليجرام غير مهيأ — التقرير في السجل فقط")
+        return 0
+    failures = 0
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     for msg in messages:
         for part in _split_message(msg):
             try:
                 resp = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": part}, timeout=15)
                 if resp.status_code != 200:
-                    print(f"⚠️ تيليجرام رفض الرسالة ({resp.status_code}): {resp.text[:200]}")
+                    failures += 1
+                    print(f"⚠️ تيليجرام رفض الرسالة ({resp.status_code}): "
+                          f"{_redact_secrets(resp.text[:200])}")
             except Exception as e:
-                print("تعذّر إرسال التقرير عبر تيليجرام:", e)
+                failures += 1
+                print("تعذّر إرسال التقرير عبر تيليجرام:", _safe_error(e))
+    return failures
 
 
 # ---------------------------------------------------------------- فحص تاريخ التعديلات (--history)
-HISTORY_MAX = int(os.environ.get("HISTORY_MAX", "60"))
+HISTORY_MAX = _env_int("HISTORY_MAX", 60, 1, 1000)
 
 
 def _list_commits(gist_id):
@@ -706,6 +960,8 @@ def _list_commits(gist_id):
                          headers=_headers(), params={"per_page": 100, "page": page}, timeout=30)
         r.raise_for_status()
         chunk = r.json()
+        if not isinstance(chunk, list):
+            raise DataError("رد قائمة التعديلات ليس قائمة")
         if not chunk:
             break
         out.extend(chunk)
@@ -720,7 +976,7 @@ def _count_trades_in(files):
     for name, entry in files.items():
         if name == CLOSED_GIST_FILE or name.startswith(ARCHIVE_PREFIX):
             try:
-                counts[name] = len(_read_json_file(entry, name))
+                counts[name] = len(_read_trade_list(entry, name))
             except Exception:
                 counts[name] = None
     return counts
@@ -730,10 +986,14 @@ def history_report():
     """يمرّ على تعديلات الـ Gist الرئيسي وGists الأرشيف، ويطبع عدد الصفقات في كل تعديل،
     ويعلّم ⚠️ أي تعديل نقص فيه العدد عن التعديل الذي قبله."""
     if not GIST_TOKEN or not GIST_ID:
-        sys.exit("❌ GIST_TOKEN أو GIST_ID غير موجودين في متغيرات البيئة.")
+        raise DataError("GIST_TOKEN أو GIST_ID غير موجودين في متغيرات البيئة.")
 
     main_files = _fetch_gist_files(GIST_ID)
-    ids = [GIST_ID] + [g for g in _find_archive_gist_ids(main_files) if g != GIST_ID]
+    archive_ids, chain_problems = _find_archive_gist_ids(main_files)
+    failures = len(chain_problems)
+    for problem in chain_problems:
+        print(f"⚠️ {problem}")
+    ids = [GIST_ID] + [g for g in archive_ids if g != GIST_ID]
     print(f"🕓 فحص تاريخ التعديلات (آخر {HISTORY_MAX} تعديل لكل Gist)\n")
 
     for gid in ids:
@@ -741,7 +1001,8 @@ def history_report():
         try:
             commits = _list_commits(gid)
         except Exception as e:
-            print(f"[{label}] تعذّر جلب التعديلات: {e}\n")
+            failures += 1
+            print(f"[{label}] تعذّر جلب التعديلات: {_safe_error(e)}\n")
             continue
         commits.reverse()  # الأقدم أولًا
         print(f"═══ [{label}] — {len(commits)} تعديل ═══")
@@ -755,7 +1016,13 @@ def history_report():
                 r.raise_for_status()
                 counts = _count_trades_in(r.json().get("files", {}))
             except Exception as e:
-                print(f"{when} | {ver[:7]} | تعذّر القراءة: {e}")
+                failures += 1
+                print(f"{when} | {ver[:7]} | تعذّر القراءة: {_safe_error(e)}")
+                continue
+            if any(v is None for v in counts.values()):
+                failures += 1
+                print(f"{when} | {ver[:7]} | ⚠️ ملف تالف/مقتطع — العدد غير موثوق: {counts}")
+                prev_total = None
                 continue
             total = sum(v for v in counts.values() if v is not None)
             delta = "" if prev_total is None else f"{total - prev_total:+d}"
@@ -764,22 +1031,28 @@ def history_report():
             print(f"{when} | {ver[:7]} | الإجمالي {total} {delta}{flag} | {detail}")
             prev_total = total
         print()
+    return failures
 
 
 def main():
-    if "--history" in sys.argv:
-        history_report()
-        return
-
-    trades, notes = load_closed_trades()
-    open_positions = load_open_positions()
+    """رمز الخروج صريح: 0 نجاح كامل، 1 فشل بيانات/إرسال/فحص تاريخ."""
+    try:
+        if "--history" in sys.argv:
+            return 1 if history_report() else 0
+        trades, notes, open_count = load_closed_trades()
+    except DataError as e:
+        print(f"❌ {_redact_secrets(e)}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"❌ فشل غير متوقع: {_safe_error(e)}", file=sys.stderr)
+        return 1
 
     print("📥 مصدر البيانات: Gist (النشط + كل الأرشيف)")
     for n in notes:
         print(f"   - {n}")
     print(f"   إجمالي المحمَّل: {len(trades)} صفقة\n")
 
-    messages, per_trade = build_messages(trades, open_count=len(open_positions))
+    messages, per_trade = build_messages(trades, open_count=open_count)
     print("\n\n".join(messages))
     print("\n— تفصيل كل صفقة —")
     for line in per_trade:
@@ -787,11 +1060,11 @@ def main():
     try:
         diagnostics_report(trades)
     except Exception as e:
-        print(f"⚠️ تعذّر طباعة التشخيص: {e}")
+        print(f"⚠️ تعذّر طباعة التشخيص: {_safe_error(e)}")
 
     # التفصيل الكامل لكل صفقة يبقى في سجل GitHub Actions فقط (لا يُرسل لتيليجرام)
-    send_telegram(messages)
+    return 1 if send_telegram(messages) else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
