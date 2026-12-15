@@ -6,32 +6,78 @@ on:
     - cron: '0,8,15,23,30,38,45,53 * * * *'
   workflow_dispatch:
 
+# مجموعة التزامن نفسها في scan.yml: التصدير المستقل لا يعمل مع البوت الدوري أبدًا،
+# فلا يقرأ حالة في منتصف حفظها ولا يتسابق مع خطوة التصدير داخل scan على كتابة
+# app_reports.json نفسه (آخر كاتب كان قد ينشر لقطة أقدم فوق الأحدث).
+# لا إلغاء لتشغيل جارٍ؛ التالي ينتظر، والمنتظر الأحدث يحل محل منتظر أقدم.
 concurrency:
-  group: app-export
+  group: market-scanner
   cancel-in-progress: false
 
+# أدنى صلاحية لازمة: قراءة المستودع فقط. الكتابة في Gist تتم بسرّ GIST_TOKEN
+# المنفصل، فلا حاجة لأي صلاحية كتابة من رمز GitHub Actions نفسه.
 permissions:
   contents: read
 
 jobs:
   export:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # مهلة قصوى أقل من دورة الجدولة: تشغيل عالق لا يحجب مجموعة التزامن
+    # (ومعها دورات البوت الدوري) حتى مهلة المنصة.
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # الإجراءات مثبّتة ببصمة كاملة لا بوسم متحرك، بنفس بصمات scan.yml المصحح
+      - name: Checkout repo
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
-      - name: Install dependencies
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # فحص مبكر: سر مفقود يفشل التشغيل أحمر فورًا بدل نجاح فارغ أو قسم ورقي
+      # فاشل بصمت. تُطبع أسماء الأسرار الناقصة فقط، لا قيمها أبدًا.
+      # PAPER_GIST_TOKEN اختياري لأن المحفظة الورقية ترجع إلى GIST_TOKEN عند غيابه،
+      # ولا أسرار تيليجرام هنا: التصدير لا يرسل تنبيهات فلا يُمنح ما لا يحتاجه.
+      - name: Verify required secrets
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          PAPER_GIST_ID: ${{ secrets.PAPER_GIST_ID }}
         run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install requests
+          missing=""
+          for name in GIST_TOKEN GIST_ID PAPER_GIST_ID; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::أسرار مطلوبة مفقودة:$missing"
+            exit 1
+          fi
+          echo "كل الأسرار المطلوبة موجودة."
+
+      # الاعتماديات من requirements.txt المصحح والمثبّت بدقة فقط:
+      # لا ترقية pip ولا تثبيت requests بلا إصدار فوقه.
+      - name: Install dependencies
+        timeout-minutes: 3
+        run: |
+          test -f requirements.txt
+          python -m pip install --disable-pip-version-check -r requirements.txt
+
+      # SCAN_INTERVAL وREGIME_MODEL مطابقان لscan.yml المصحح حرفيًا حتى يحسب
+      # قسم market_now نظام السوق بنفس إعدادات البوت الحي لا بافتراضات قد تنحرف.
+      # رمز خروج السكريبت غير الصفري عند فشل أي قسم يظهر التشغيل فاشلًا أحمر.
       - name: Export app data
+        timeout-minutes: 5
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: ${{ secrets.GIST_ID }}
           PAPER_GIST_ID: ${{ secrets.PAPER_GIST_ID }}
           PAPER_GIST_TOKEN: ${{ secrets.PAPER_GIST_TOKEN }}
           APP_SIM_SINCE: ${{ vars.APP_SIM_SINCE }}
+          SCAN_INTERVAL: '1h'
+          REGIME_MODEL: 'pro'
         run: python export_app_data.py

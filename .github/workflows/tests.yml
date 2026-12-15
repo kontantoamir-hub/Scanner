@@ -1,5 +1,7 @@
 name: Tests
 
+# المحفزات الأصلية كما هي: أي تغيير بايثون أو اعتماديات أو هذا الملف نفسه
+# يشغّل الاختبارات في طلبات الدمج وعلى main، مع إمكانية التشغيل اليدوي.
 on:
   pull_request:
     paths:
@@ -14,9 +16,13 @@ on:
       - '.github/workflows/tests.yml'
   workflow_dispatch: {}
 
+# أدنى صلاحية لازمة: قراءة المستودع فقط. الاختبارات محلية بالكامل
+# (بلا شبكة ولا أسرار)، فلا حاجة لأي صلاحية كتابة.
 permissions:
   contents: read
 
+# تشغيل أحدث لكل مرجع يلغي السابق: آمن هنا لأن الاختبارات لا تحفظ حالة،
+# بخلاف scan.yml الذي لا يُلغى تشغيله الجاري أبدًا.
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
@@ -26,16 +32,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # الإجراءات مثبّتة ببصمة كاملة لا بوسم متحرك، بنفس بصمات scan.yml
+      # المصحح (checkout v5 / setup-python v6).
       - name: Checkout repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        timeout-minutes: 3
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Run unit tests (regime)
-        run: python -m unittest test_regime -v
+      # الملفان معًا في أمر واحد: فشل أي اختبار في أيٍّ منهما يرجع برمز
+      # خروج غير صفري فيظهر التشغيل أحمر (لا continue-on-error).
+      # لا متغيرات بيئة هنا: الاختبارات تثبّت إعداداتها بنفسها، وأي متغير
+      # مثل MARKET_REGIME_ADX_THRESHOLD لا يقرأه scanner.py أصلًا فيكون
+      # ميتًا ومضللًا. ولا مدخلات خارجية تُحقن في shell.
+      - name: Run unit tests (regime + management engine)
+        timeout-minutes: 5
+        run: python -m unittest test_regime test_mgmt_engine -v

@@ -1,5 +1,6 @@
 name: Trade Simulator
 
+# تشغيل يدوي فقط كما كان: محاكاة قراءة فقط ترسل نتيجتها عبر تيليجرام.
 on:
   workflow_dispatch:
     inputs:
@@ -32,25 +33,107 @@ on:
           - tp3
         default: tp1
 
+# لا محاكاتان معًا: نتيجتان متزامنتان على تيليجرام تربكان، وإلغاء الجارية
+# قد يقطع إرسالًا في المنتصف؛ التالية تنتظر دورها. مجموعة خاصة بالمحاكي:
+# قراءة فقط فلا تحجب دورات البوت (scan.yml).
+concurrency:
+  group: trade-simulator
+  cancel-in-progress: false
+
+# أدنى صلاحية لازمة: قراءة المستودع فقط. قراءة الـGist وإرسال تيليجرام
+# بأسرارهما المنفصلة، فلا صلاحية كتابة من رمز GitHub Actions نفسه.
+permissions:
+  contents: read
+
 jobs:
   simulate:
     runs-on: ubuntu-latest
+    # مهلة قصوى صريحة: تشغيل عالق لا يحجب مجموعة التزامن حتى مهلة المنصة.
+    timeout-minutes: 15
     steps:
+      # التحقق من المدخلات والأسرار قبل لمس الكود. المدخلات تمر عبر env
+      # ولا تُدمج في نص السكربت أبدًا (كانت تُحقن داخل أمر shell مباشرة،
+      # فقيمة مثل $(...) في days/amount تُنفَّذ). تُطبع أسماء الأسرار
+      # الناقصة فقط، لا قيمها.
+      - name: Validate inputs and secrets
+        env:
+          INPUT_DAYS: ${{ inputs.days }}
+          INPUT_AMOUNT: ${{ inputs.amount }}
+          INPUT_TYPE: ${{ inputs.trade_type }}
+          INPUT_TP: ${{ inputs.tp_target }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$INPUT_DAYS" | grep -Eq '^[0-9]{1,4}$' \
+             || [ "$INPUT_DAYS" -lt 1 ] || [ "$INPUT_DAYS" -gt 3650 ]; then
+            echo "::error::days يجب أن يكون عددًا صحيحًا بين 1 و3650"
+            exit 1
+          fi
+          if ! printf '%s' "$INPUT_AMOUNT" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+            echo "::error::amount يجب أن يكون مبلغًا موجبًا بصيغة رقمية بسيطة"
+            exit 1
+          fi
+          if printf '%s' "$INPUT_AMOUNT" | grep -Eq '^0+(\.0+)?$'; then
+            echo "::error::amount يجب أن يكون أكبر من صفر"
+            exit 1
+          fi
+          case "$INPUT_TYPE" in
+            all|official|early|breakout|experimental) ;;
+            *) echo "::error::trade_type غير معروف"; exit 1 ;;
+          esac
+          case "$INPUT_TP" in
+            tp1|tp2|tp3) ;;
+            *) echo "::error::tp_target غير معروف"; exit 1 ;;
+          esac
+          missing=""
+          for name in GIST_TOKEN GIST_ID TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::أسرار مطلوبة مفقودة:$missing"
+            exit 1
+          fi
+          echo "المدخلات والأسرار سليمة: days=$INPUT_DAYS amount=$INPUT_AMOUNT type=$INPUT_TYPE tp=$INPUT_TP"
+
+      # الإجراءات مثبّتة ببصمة كاملة لا بوسم متحرك، بنفس بصمات scan.yml المصحح
       - name: Checkout repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: "3.11"
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
 
+      # الاعتماديات من requirements.txt المثبّتة الإصدار، لا requests طليقة
       - name: Install dependencies
-        run: pip install requests
+        timeout-minutes: 3
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
+      # المدخلات عبر env مقتبسة، لا دمج في نص الأمر. رمز خروج السكريبت
+      # غير الصفري (بيانات تالفة/إرسال فاشل) يظهر التشغيل فاشلًا أحمر
+      # بدل نتيجة ناقصة أو غائبة بصمت. --debug كما كان.
       - name: Run simulator
+        timeout-minutes: 10
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: ${{ secrets.GIST_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python trade_simulator.py --days "${{ github.event.inputs.days }}" --amount "${{ github.event.inputs.amount }}" --type "${{ github.event.inputs.trade_type }}" --tp "${{ github.event.inputs.tp_target }}" --debug
+          INPUT_DAYS: ${{ inputs.days }}
+          INPUT_AMOUNT: ${{ inputs.amount }}
+          INPUT_TYPE: ${{ inputs.trade_type }}
+          INPUT_TP: ${{ inputs.tp_target }}
+        run: >-
+          python trade_simulator.py
+          --days "$INPUT_DAYS"
+          --amount "$INPUT_AMOUNT"
+          --type "$INPUT_TYPE"
+          --tp "$INPUT_TP"
+          --debug

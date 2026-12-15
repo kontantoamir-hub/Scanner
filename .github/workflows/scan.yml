@@ -1,5 +1,7 @@
 name: Market Scanner
 
+# تشغيل واحد فقط في كل مرة: لا إلغاء لتشغيل جارٍ قد يكون في منتصف حفظ
+# الحالة، والتشغيل التالي ينتظر دوره بدل الكتابة المتداخلة فوق الحالة نفسها.
 concurrency:
   group: market-scanner
   cancel-in-progress: false
@@ -9,23 +11,63 @@ on:
     - cron: '4,19,34,49 * * * *'   # كل 15 دقيقة تقريبًا، بإزاحة عن بداية الساعة لتقليل الزحمة
   workflow_dispatch: {}       # يسمح بالتشغيل اليدوي من تبويب Actions لأي وقت
 
+# أدنى صلاحية لازمة: قراءة المستودع فقط. الكتابة في Gist تتم بسرّ GIST_TOKEN
+# المنفصل، فلا حاجة لأي صلاحية كتابة من رمز GitHub Actions نفسه.
+permissions:
+  contents: read
+
 jobs:
   scan:
     runs-on: ubuntu-latest
+    # مهلة قصوى أقل من دورة الجدولة (15 دقيقة): تشغيل عالق لا يحجب دورات
+    # كاملة حتى مهلة المنصة، ودورة سليمة لا تُقطع.
+    timeout-minutes: 12
     steps:
+      # الإجراءات مثبّتة ببصمة كاملة لا بوسم متحرك (checkout v5 / setup-python v6)
       - name: Checkout repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # فحص مبكر: سر مفقود يفشل التشغيل أحمر فورًا بدل أيام من الأخضر الفارغ.
+      # تُطبع أسماء الأسرار الناقصة فقط، لا قيمها أبدًا.
+      # PAPER_GIST_TOKEN اختياري لأن paper_trading.py يرجع إلى GIST_TOKEN عند غيابه.
+      - name: Verify required secrets
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          PAPER_GIST_ID: ${{ secrets.PAPER_GIST_ID }}
+          PAPER_TELEGRAM_TOKEN: ${{ secrets.PAPER_TELEGRAM_TOKEN }}
+          PAPER_TELEGRAM_CHAT_ID: ${{ secrets.PAPER_TELEGRAM_CHAT_ID }}
+        run: |
+          missing=""
+          for name in TELEGRAM_TOKEN TELEGRAM_CHAT_ID GIST_TOKEN GIST_ID \
+                      PAPER_GIST_ID PAPER_TELEGRAM_TOKEN PAPER_TELEGRAM_CHAT_ID; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::أسرار مطلوبة مفقودة:$missing"
+            exit 1
+          fi
+          echo "كل الأسرار المطلوبة موجودة."
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        timeout-minutes: 3
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
-      
+      # فشل الجلب أو الحفظ داخل scanner.py يرجع برمز خروج غير صفري،
+      # فيظهر التشغيل فاشلًا أحمر لا ناجحًا أخضر.
       - name: Run scanner
+        timeout-minutes: 8
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -37,13 +79,13 @@ jobs:
           PAPER_TELEGRAM_CHAT_ID: ${{ secrets.PAPER_TELEGRAM_CHAT_ID }}
           SCAN_INTERVAL: '1h'
           SCAN_DEPTH: '120'
-          MARKET_REGIME_ADX_THRESHOLD: '25'
           REGIME_MODEL: 'pro'   # 'legacy' للرجوع لنظام السوق القديم
         run: python scanner.py
 
+      # التصدير بعد نجاح المسح فقط: فشله يظهر أحمر، ولا ينشر بيانات قديمة
+      # بطابع زمني جديد إذا فشل المسح أو الحفظ قبله.
       - name: Export app data
-        if: always()
-        continue-on-error: true
+        timeout-minutes: 2
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: ${{ secrets.GIST_ID }}

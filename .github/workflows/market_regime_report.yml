@@ -1,24 +1,66 @@
 name: Market Regime Report
 
+# تشغيل يدوي فقط كما كان: تقرير قراءة فقط، لا جدولة ولا كتابة في أي حالة.
 on:
   workflow_dispatch:
+
+# تشغيلان متزامنان لا يفيدان ويضاعفان قراءة الـGist؛ التالي ينتظر دوره
+# ولا يُلغى الجاري. مجموعة خاصة بالتقرير: لا يحجب دورات البوت (scan.yml)
+# لأنه لا يكتب شيئًا.
+concurrency:
+  group: market-regime-report
+  cancel-in-progress: false
+
+# أدنى صلاحية لازمة: قراءة المستودع فقط. قراءة الـGist بسرّ GIST_TOKEN
+# المنفصل، فلا حاجة لأي صلاحية كتابة من رمز GitHub Actions نفسه.
+permissions:
+  contents: read
 
 jobs:
   report:
     runs-on: ubuntu-latest
+    # مهلة قصوى صريحة: تشغيل عالق لا يحجب مجموعة التزامن حتى مهلة المنصة.
+    timeout-minutes: 15
     steps:
+      # فحص مبكر قبل لمس الكود: سر مفقود يفشل التشغيل أحمر فورًا بدل
+      # تقرير «صفر صفقة» ناجح فوق بيانات لم تُقرأ. تُطبع الأسماء فقط.
+      - name: Verify required secrets
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+        run: |
+          missing=""
+          for name in GIST_TOKEN GIST_ID; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::أسرار مطلوبة مفقودة:$missing"
+            exit 1
+          fi
+          echo "كل الأسرار المطلوبة موجودة."
+
+      # الإجراءات مثبّتة ببصمة كاملة لا بوسم متحرك، بنفس بصمات scan.yml المصحح
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: "3.11"
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
 
+      # الاعتماديات من requirements.txt المثبّتة الإصدار، لا requests طليقة
       - name: Install dependencies
-        run: pip install requests
+        timeout-minutes: 3
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
 
+      # رمز خروج السكريبت غير الصفري عند أي فشل بيانات يظهر التشغيل فاشلًا.
+      # SCAN_INTERVAL كما كان: scanner.py المستورد يقرؤه عند التحميل.
       - name: Run report
+        timeout-minutes: 10
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
           GIST_ID: ${{ secrets.GIST_ID }}

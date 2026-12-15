@@ -4,29 +4,72 @@ on:
   workflow_dispatch:
     inputs:
       since:
-        description: "اختياري: فقط الصفقات المغلقة بعد هذا الوقت (YYYY-MM-DD HH:MM:SS) — مثلاً لحظة الـ Reset"
+        description: "اختياري: فقط الصفقات المغلقة منذ هذا الوقت (YYYY-MM-DD HH:MM:SS) — مثلاً لحظة الـ Reset"
         required: false
         default: ""
+
+# تشغيل واحد في كل مرة حتى لا يصل تقريرا تيليجرام متداخلان من لقطتين مختلفتين؛
+# لا إلغاء لتشغيل جارٍ، والتالي ينتظر دوره.
+concurrency:
+  group: paper-stats-report
+  cancel-in-progress: false
+
+# أدنى صلاحية: قراءة المستودع فقط. قراءة Gist بسرّ منفصل.
+permissions:
+  contents: read
 
 jobs:
   report:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      # الإجراءات مثبّتة ببصمة كاملة لا بوسم متحرك (checkout v5 / setup-python v6)
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-      - name: Install dependencies
-        run: pip install requests
-
-      - name: Run paper stats
+      # فحص مبكر: PAPER_GIST_ID إلزامي (لا معرّف افتراضي بالكود بعد التصحيح،
+      # فغيابه كان يعني قراءة Gist قديم مكتوب بالكود وتقديمه كأنه الحالي)،
+      # ويكفي أحد التوكنين كما في paper_trading.py. الأسماء فقط لا القيم.
+      # أسرار تيليجرام اختيارية فلا تُفرض.
+      - name: فحص الأسرار المطلوبة
         env:
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          PAPER_GIST_TOKEN: ${{ secrets.PAPER_GIST_TOKEN }}
+          PAPER_GIST_ID: ${{ secrets.PAPER_GIST_ID }}
+        run: |
+          missing=""
+          if [ -z "$GIST_TOKEN" ] && [ -z "$PAPER_GIST_TOKEN" ]; then
+            missing="$missing GIST_TOKEN/PAPER_GIST_TOKEN"
+          fi
+          if [ -z "$PAPER_GIST_ID" ]; then missing="$missing PAPER_GIST_ID"; fi
+          if [ -n "$missing" ]; then
+            echo "::error::أسرار مطلوبة مفقودة:$missing"
+            exit 1
+          fi
+          echo "كل الأسرار المطلوبة موجودة."
+
+      - name: تثبيت المتطلبات
+        timeout-minutes: 3
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      # المدخل يمر عبر البيئة لا يُحقن في نص الأوامر، وصيغته يتحقق منها
+      # paper_stats.py نفسه برمز خروج صريح. فشل البيانات/الإرسال أحمر.
+      - name: تشغيل تقرير المحفظة الوهمية
+        timeout-minutes: 10
+        env:
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          PAPER_GIST_TOKEN: ${{ secrets.PAPER_GIST_TOKEN }}
+          PAPER_GIST_ID: ${{ secrets.PAPER_GIST_ID }}
           PAPER_TELEGRAM_TOKEN: ${{ secrets.PAPER_TELEGRAM_TOKEN }}
           PAPER_TELEGRAM_CHAT_ID: ${{ secrets.PAPER_TELEGRAM_CHAT_ID }}
-          SINCE: ${{ github.event.inputs.since }}
+          SINCE: ${{ inputs.since }}
         run: |
           if [ -n "$SINCE" ]; then
             python paper_stats.py --since "$SINCE"
