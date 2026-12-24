@@ -1491,6 +1491,12 @@ def score_at(i, ind, apply_extra_filters=True):
         "rsi_state": rsi_state,
         "macd_bull": macd_bull,
         "bb_state": bb_state,
+        # قيم خام لمكوّنات الدرجة، للتسجيل القياسي فقط (flag_log) — لا تدخل أي قرار
+        "macd_hist": ind["macd"][i] - ind["signal"][i],
+        "bb_pos": ((price - ind["bb_lower"][i]) / (ind["bb_upper"][i] - ind["bb_lower"][i])
+                   if ind["bb_upper"][i] > ind["bb_lower"][i] else None),
+        "vol_ratio": (ind["vols"][i] / ind["vol_avg"][i]) if ind["vol_avg"][i] else None,
+        "ema_diff_pct": ((ind["ema7"][i] - ind["ema14"][i]) / price * 100) if price else None,
     }
 
 
@@ -1968,6 +1974,12 @@ def analyze_symbol(t, interval, error_list=None):
             "rsi_state": r["rsi_state"],
             "macd_bull": r["macd_bull"],
             "bb_state": r["bb_state"],
+            # مكوّنات الدرجة الخام للتسجيل القياسي فقط (flag_log) — لا قرار يقرؤها
+            "rsi": r["rv"], "adx": r["adx_val"],
+            "plus_di": r["plus_di"], "minus_di": r["minus_di"],
+            "macd_hist": r["macd_hist"], "bb_pos": r["bb_pos"],
+            "vol_ratio": r["vol_ratio"], "ema_diff_pct": r["ema_diff_pct"],
+            "mfi": ind["mfi"][last] if ind.get("mfi") else None,
             "squeeze": squeeze_raw,            # الخام (يُستخدم لأهلية الإشارة المبكرة، كالقديم)
             "squeeze_trend_filtered": squeeze,  # المفلتر بالاتجاه (يُستخدم فقط لبونص الدرجة الرسمية)
             "accumulation": accumulation,

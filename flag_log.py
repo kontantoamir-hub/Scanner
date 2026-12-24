@@ -153,6 +153,41 @@ def _gate_reasons(r, signal_type, ctx):
     return list(dict.fromkeys(reasons))
 
 
+# مكوّنات الدرجة والمؤشرات كما هي في نتيجة الماسح، للتسجيل القياسي فقط:
+# بها يُعرف لاحقًا أي مؤشر ارتبط بالفوز وأيها بالخسارة. لا قرار يقرؤها.
+INDICATOR_FIELDS = (
+    "rsi", "rsi_state", "macd_bull", "macd_hist", "ema_diff_pct",
+    "bb_state", "bb_pos", "vol_confirm", "vol_ratio", "trend_up",
+    "momentum_agree", "adx", "plus_di", "minus_di", "di_confirm",
+    "ranging", "obv_confirm", "divergence", "near_resistance",
+    "extended", "persistent", "squeeze", "squeeze_trend_filtered",
+    "accumulation", "momentum", "mfi", "htf_aligned",
+    "breakout_score", "experimental_score", "early_confidence",
+    "early_gate_score",
+)
+INDICATOR_DETAIL_FIELDS = ("breakout_details", "experimental_details")
+
+
+def _indicators(r):
+    """ينسخ مكوّنات الدرجة من نتيجة الماسح بقيم منقّاة (رقم/منطقي فقط).
+    الحقل الغائب أو الفاسد يُتخطى، فلا يكسر التسجيلَ نتيجةٌ قديمة الشكل."""
+    out = {}
+    for key in INDICATOR_FIELDS:
+        value = r.get(key)
+        if isinstance(value, bool):
+            out[key] = value
+        elif _num(value) is not None:
+            out[key] = _num(value)
+    for key in INDICATOR_DETAIL_FIELDS:
+        details = r.get(key)
+        if isinstance(details, dict):
+            clean = {k: v for k, v in details.items()
+                     if isinstance(v, bool) or _num(v) is not None}
+            out[key] = {k: (v if isinstance(v, bool) else _num(v))
+                        for k, v in clean.items()}
+    return out
+
+
 def _is_near(r, signal_type):
     if signal_type == "official":
         return (_num(r.get("score")) or 0) >= OFFICIAL_NEAR_SCORE
@@ -208,6 +243,7 @@ def build_records(results, eligible, fresh, ctx, now=None):
                 "atr_pct": _num(r.get("atr_pct")),
                 "rr": _num(r.get(rr_key)),
                 "market_regime": ctx.get("market_regime"),
+                "indicators": _indicators(r),
             })
     return records
 
