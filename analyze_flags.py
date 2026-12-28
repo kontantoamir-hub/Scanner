@@ -47,7 +47,7 @@ try:
 except ImportError:
     requests = None
 
-TYPES = ("official", "early", "breakout", "experimental")
+TYPES = ("official", "early", "breakout", "experimental", "official_v2", "early_v2")
 
 AR_REASON = {
     "score_low": "الدرجة أقل من العتبة",
@@ -75,7 +75,8 @@ AR_REASON = {
 }
 
 AR_TYPE = {"official": "رسمية", "early": "مبكرة",
-           "breakout": "انفجار", "experimental": "تجريبية"}
+           "breakout": "انفجار", "experimental": "تجريبية",
+           "official_v2": "رسمية-2", "early_v2": "مبكرة-2"}
 
 
 # ------------------------------------------------------------------ قراءة

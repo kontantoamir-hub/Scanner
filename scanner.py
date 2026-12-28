@@ -227,6 +227,45 @@ EXTENSION_ATR_THRESHOLD = _env_float("EXTENSION_ATR_THRESHOLD", 3.0, 0, 100, min
 OFFICIAL_USE_ADAPTIVE = _env_bool("OFFICIAL_USE_ADAPTIVE", False)
 OFFICIAL_USE_REGIME = _env_bool("OFFICIAL_USE_REGIME", True)
 
+# ---------- تجميد الرسمية/المبكرة الأصليتين وقياس ظلي لنسختين جديدتين ----------
+# بقرار Hiho في 28 ديسمبر 2026 بعد حكم 302 صفقة واتفاق المجلس مع Pally:
+# الأصليتان مجمّدتان (لا صفقات جديدة ولا تنبيهات ولا فتح بالمحفظة الوهمية)
+# مع بقاء أهليتهما وتسجيل أعلامهما ومؤشراتهما كما هو. النسختان الظليتان
+# بنفس شروط أصليهما زائد بوابة واحدة لكل منهما، وصفقاتهما منفصلة تمامًا
+# عن الأصلية والمحفظة الوهمية وبلا أي تنبيه تيليجرام، وعدّاداهما من الصفر.
+FROZEN_TYPES = ("official", "early")
+SHADOW_OFFICIAL_MAX_ATR_PCT = 3.0   # رسمية-2: يُقبل ATR% أقل من 3 فقط
+SHADOW_EARLY_MIN_VOL_RATIO = 1.0    # مبكرة-2: يُقبل vol_ratio فوق 1.0 فقط
+
+
+def _finite_num(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def shadow_official_pass(r):
+    """بوابة رسمية-2 الوحيدة فوق شروط الرسمية: ATR% أقل من 3 (3 نفسها مرفوضة)."""
+    atr = r.get("atr_pct") if isinstance(r, dict) else None
+    return _finite_num(atr) and atr < SHADOW_OFFICIAL_MAX_ATR_PCT
+
+
+def shadow_early_pass(r):
+    """بوابة مبكرة-2 الوحيدة فوق شروط المبكرة: نسبة حجم فوق 1.0 (1.0 نفسها مرفوضة)."""
+    ratio = r.get("vol_ratio") if isinstance(r, dict) else None
+    return _finite_num(ratio) and ratio > SHADOW_EARLY_MIN_VOL_RATIO
+
+
+def shadow_eligible(strong, early_eligible):
+    """يشتق مؤهلي النسختين الظليتين من مؤهلي الأصليتين دون تغيير شروطهما."""
+    return ([r for r in strong if shadow_official_pass(r)],
+            [r for r in early_eligible if shadow_early_pass(r)])
+
+
+def _is_silent(pos):
+    """صفقة لا تُرسل عنها أي رسالة: الظلية دائمًا، والمبكرة الاحتمالية كما كانت."""
+    return bool(pos.get("shadow")) or (
+        pos.get("alert_message_id") is None and pos.get("type") == "early")
+
 # ---------- إعدادات الإشارات المبكرة (انضغاط تقلب / تراكم صامت) ----------
 SQUEEZE_LOOKBACK = 20           # عدد الشموع لحساب متوسط عرض نطاق Bollinger
 SQUEEZE_RATIO_THRESHOLD = 0.6   # عرض النطاق الحالي <= هذه النسبة من المتوسط -> يُعتبر انضغاطًا
@@ -2418,6 +2457,8 @@ GIST_ID = os.environ.get("GIST_ID")
 GIST_FILENAME = "alerted_state.json"
 POSITIONS_GIST_FILE = "open_positions.json"   # الصفقات المفتوحة قيد المتابعة (نفس الـ Gist، ملف منفصل)
 CLOSED_GIST_FILE = "closed_trades.json"       # السجل "النشط": أحدث الصفقات فقط (قراءة سريعة، دائمًا صغير وآمن)
+SHADOW_POSITIONS_GIST_FILE = "shadow_positions.json"        # صفقات رسمية-2/مبكرة-2 الظلية المفتوحة (منفصلة تمامًا)
+SHADOW_CLOSED_GIST_FILE = "shadow_closed_trades.json"       # مغلقات النسختين الظليتين فقط (عدّادان من الصفر)
 STATS_GIST_FILE = "stats.json"                # إحصائيات أداء محسوبة دوريًا من closed_trades (خيار 3: تتبع فقط)
 ACTIVE_HISTORY_SIZE = 150                     # عدد الصفقات المحفوظة في السجل النشط قبل ترحيل الأقدم للأرشيف
 ARCHIVE_PREFIX = "closed_trades_archive_"     # بادئة ملفات الأرشيف المرقّمة داخل كل Gist أرشيف
@@ -2818,6 +2859,24 @@ def load_positions(gist_files):
     return positions
 
 
+def load_shadow_positions(gist_files):
+    """يحمّل الصفقات الظلية المفتوحة بنفس صرامة load_positions: غياب الملف
+    يعني لا صفقات ظلية بعد (أول تشغيل بعد التعديل)، وفساده يرفع
+    PositionsCorruptedError بدل الكتابة فوقه بحالة فارغة."""
+    if SHADOW_POSITIONS_GIST_FILE not in gist_files:
+        return []
+    try:
+        positions = _gist_read_json_list(
+            gist_files[SHADOW_POSITIONS_GIST_FILE], SHADOW_POSITIONS_GIST_FILE)
+    except GistContentError as e:
+        raise PositionsCorruptedError(str(e)) from e
+    for pos in positions:
+        if not isinstance(pos.get("symbol"), str) or not pos["symbol"]:
+            raise PositionsCorruptedError(
+                f"{SHADOW_POSITIONS_GIST_FILE}: صفقة ظلية بلا رمز صالح — لن يُكتب فوق الملف")
+    return positions
+
+
 def load_closed(gist_files):
     """السجل النشط للصفقات المغلقة بالقراءة الموحّدة (معالجة الاقتطاع والتحقق).
     غياب الملف يعني سجلًا فارغًا؛ فساده يرفع GistContentError صريحًا بدل إرجاع
@@ -3179,14 +3238,18 @@ def _engine_key(symbol, kind="official"):
     return f"{ADAPTIVE_ENGINE_VERSION}:{symbol}{suffix}"
 
 
-def build_alerted_keys(strong, early_eligible, breakout_eligible, experimental_eligible):
+def build_alerted_keys(strong, early_eligible, breakout_eligible, experimental_eligible,
+                       shadow_official=(), shadow_early=()):
     """كل مفاتيح الإشارات المؤهلة هذه الدورة — تُحفظ كذاكرة تنبيهات. تُبنى من الرموز
-    الخام بنفس دالة _engine_key المستخدمة في فلترة fresh*، فتتطابق المفاتيح تمامًا."""
+    الخام بنفس دالة _engine_key المستخدمة في فلترة fresh*، فتتطابق المفاتيح تمامًا.
+    مفاتيح النسختين الظليتين منفصلة (official_v2/early_v2) فلا تمنع إحداهما الأخرى."""
     return (
         {_engine_key(r["symbol"], "official") for r in strong}
         | {_engine_key(r["symbol"], "early") for r in early_eligible}
         | {_engine_key(r["symbol"], "breakout") for r in breakout_eligible}
         | {_engine_key(r["symbol"], "experimental") for r in experimental_eligible}
+        | {_engine_key(r["symbol"], "official_v2") for r in shadow_official}
+        | {_engine_key(r["symbol"], "early_v2") for r in shadow_early}
     )
 
 
@@ -3384,7 +3447,8 @@ def compute_stats(history):
 
 
 def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist_files,
-                   _message_ids_only=False):
+                   _message_ids_only=False, shadow_positions=None,
+                   shadow_closed_delta=None):
     """
     يحفظ في نفس الطلب: حالة التنبيهات + BTC Dominance + الصفقات المفتوحة،
     ويُلحق أي صفقات أُغلقت هذا التشغيل بسجل closed_trades (مع ترحيل الفائض للأرشيف
@@ -3517,6 +3581,46 @@ def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist
         if stats:
             files[STATS_GIST_FILE] = json.dumps(stats, ensure_ascii=False, separators=(',', ':'))
 
+    # الصفقات الظلية تُحفظ في ملفيها المنفصلين داخل نفس طلب الحفظ، فلا تختلط
+    # بالأصلية ولا بالمغلقات ولا بالإحصائيات. غياب الوسيطين (نداءات قديمة)
+    # يعني لا مساس بملفي الظلية أصلًا.
+    if shadow_positions is not None:
+        shadow_to_save = list(shadow_positions)
+        shadow_history = None
+        if shadow_closed_delta:
+            if SHADOW_CLOSED_GIST_FILE in gist_files:
+                try:
+                    shadow_history = _gist_read_json_list(
+                        gist_files[SHADOW_CLOSED_GIST_FILE], SHADOW_CLOSED_GIST_FILE)
+                except GistContentError as e:
+                    print(f"❌ تعذّرت قراءة مغلقات الظلية، لن يُكتب فوقها: {_safe_error(e)}")
+                    send_admin_alert(
+                        f"تعذّرت قراءة {SHADOW_CLOSED_GIST_FILE} — أُبقيت مغلقات "
+                        f"الظلية بقائمة مفتوحتها وتُعاد معالجتها بالتشغيلة القادمة: "
+                        f"{_safe_error(e)}")
+            else:
+                shadow_history = []
+            if shadow_history is None:
+                # كما في الأصلية: المغلقة التي تعذّر تسجيلها تبقى بالمفتوحة
+                # فتُرحَّل للسجل بالتشغيلة القادمة بدل ضياعها.
+                shadow_to_save = shadow_to_save + list(shadow_closed_delta)
+            else:
+                shadow_history.extend(shadow_closed_delta)
+                files[SHADOW_CLOSED_GIST_FILE] = json.dumps(
+                    shadow_history, ensure_ascii=False, separators=(',', ':'))
+        try:
+            old_shadow = load_shadow_positions(gist_files)
+        except PositionsCorruptedError as e:
+            print(f"❌ ملف الصفقات الظلية تالف، لن يُكتب فوقه: {_safe_error(e)}")
+            send_admin_alert(
+                f"ملف {SHADOW_POSITIONS_GIST_FILE} تالف أو تعذّرت قراءته كاملًا — "
+                f"لم تُحفظ الصفقات الظلية هذه التشغيلة. يلزم فحصه يدويًا.\n"
+                f"التفاصيل: {_safe_error(e)}")
+            old_shadow = None
+        if old_shadow is not None and old_shadow != shadow_to_save:
+            files[SHADOW_POSITIONS_GIST_FILE] = json.dumps(
+                shadow_to_save, ensure_ascii=False, separators=(',', ':'))
+
     saved_ok = _gist_patch_files(files)
     _LAST_SAVE_SUCCEEDED = bool(saved_ok)
     if not saved_ok:
@@ -3545,7 +3649,7 @@ def save_all_state(alerted_symbols, btc_dominance, positions, closed_delta, gist
 
 # ---------------- تتبع الصفقات المفتوحة (TP / SL) ----------------
 
-def open_new_positions(positions, fresh_signals, market_regime=None):
+def open_new_positions(positions, fresh_signals, market_regime=None, shadow=False):
     """يضيف كل إشارة شراء جديدة أُرسلت كصفقة مفتوحة قيد المتابعة. يُعدّل القائمة في المكان (in place)."""
     for r in fresh_signals:
         if r.get("entry") is None:
@@ -3567,7 +3671,8 @@ def open_new_positions(positions, fresh_signals, market_regime=None):
             "opened_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "monitor_interval": MONITOR_INTERVAL,
             "initial_risk": r["entry"] - r["sl"],  # المخاطرة الأصلية (وحدة سعر) -- تُستخدم لاحقًا بحساب Breakeven/R
-            "type": "official",
+            "type": "official_v2" if shadow else "official",
+            "shadow": bool(shadow),
             "rr": r.get("rr"),
             **_mgmt_fields(r["entry"], r["sl"]),
             "concurrent_signals": r.get("concurrent_signals", []),
@@ -3590,12 +3695,12 @@ def open_new_positions(positions, fresh_signals, market_regime=None):
             "di_confirm": r.get("di_confirm"),
             "momentum_agree": r.get("momentum_agree"),
             # message_id ونص رسالة الإشارة الأصلية -> تُستخدم لاحقًا لتعديل نفس الرسالة (شطب + نتيجة) عند الإغلاق
-            "alert_message_id": r.get("_msg_id"),
-            "alert_text": r.get("_alert_text"),
+            "alert_message_id": None if shadow else r.get("_msg_id"),
+            "alert_text": None if shadow else r.get("_alert_text"),
         })
 
 
-def open_new_early_positions(positions, fresh_early_signals, market_regime=None):
+def open_new_early_positions(positions, fresh_early_signals, market_regime=None, shadow=False):
     """
     يفتح متابعة تلقائية (TP/SL) لإشارات مبكرة توفّرت لها أهداف تقديرية، بنفس آلية
     الصفقات الرسمية لكن بحقل type="early" يُستخدم لاحقًا لتمييز رسائل النتيجة.
@@ -3620,7 +3725,8 @@ def open_new_early_positions(positions, fresh_early_signals, market_regime=None)
             "opened_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "monitor_interval": MONITOR_INTERVAL,
             "initial_risk": r["early_entry"] - r["early_sl"],
-            "type": "early",
+            "type": "early_v2" if shadow else "early",
+            "shadow": bool(shadow),
             "rr": r.get("early_rr"),
             **_mgmt_fields(r["early_entry"], r["early_sl"]),
             "concurrent_signals": r.get("concurrent_signals", []),
@@ -3640,8 +3746,8 @@ def open_new_early_positions(positions, fresh_early_signals, market_regime=None)
             "obv_confirm": r.get("obv_confirm"),
             "htf_aligned": r.get("htf_aligned"),
             "momentum": r.get("momentum"),
-            "alert_message_id": r.get("_msg_id"),
-            "alert_text": r.get("_alert_text"),
+            "alert_message_id": None if shadow else r.get("_msg_id"),
+            "alert_text": None if shadow else r.get("_alert_text"),
         })
 
 
@@ -4152,7 +4258,7 @@ def check_open_positions(positions, price_map, monitor_map=None):
             still_open.append(pos)
             continue
 
-        silent = pos.get("alert_message_id") is None and pos.get("type") == "early"
+        silent = _is_silent(pos)
         events = []
         opened_ms = _parse_opened_epoch_ms(pos.get("opened_at")) or 0
         step_ms = _interval_ms(MONITOR_INTERVAL)
@@ -4371,7 +4477,7 @@ def protect_positions_on_regime_flip(positions, market_regime, price_map):
     if not REGIME_PROTECT_ENABLED or market_regime is None or market_regime not in REGIME_PROTECT_ON:
         return positions, []
 
-    still_open, closed_now, protected = [], [], []
+    still_open, closed_now, protected, protected_alert = [], [], [], []
     for pos in positions:
         if pos.get("regime_protected") or pos.get("be_done"):
             # صفقة محمية أو عدّاء بعد تعادل: SL أصبح أعلى من الأصل — لا فعل هنا
@@ -4400,6 +4506,8 @@ def protect_positions_on_regime_flip(positions, market_regime, price_map):
                 pos["regime_protected_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 pos["regime_protected_regime"] = market_regime
                 protected.append(symbol)
+                if not pos.get("shadow"):
+                    protected_alert.append(symbol)
             still_open.append(pos)
             continue
 
@@ -4407,7 +4515,7 @@ def protect_positions_on_regime_flip(positions, market_regime, price_map):
         #    (فقط لو السعر ما زال فوق SL، وإلا يتكفّل check_open_positions بإغلاقها عند SL)
         if (REGIME_PROTECT_CLOSE_LOSS_R > 0 and risk and risk > 0 and price > sl
                 and (entry - price) >= risk * REGIME_PROTECT_CLOSE_LOSS_R):
-            silent = pos.get("alert_message_id") is None and pos.get("type") == "early"
+            silent = _is_silent(pos)
             result_text = format_regime_exit(pos, price, market_regime)
             if not silent:
                 send_telegram(result_text)
@@ -4425,10 +4533,11 @@ def protect_positions_on_regime_flip(positions, market_regime, price_map):
 
     if protected:
         print(f"🛡️ حماية انقلاب السوق ({market_regime}): نُقل SL للتعادل لـ {len(protected)} صفقة: {', '.join(protected)}")
-        send_telegram(
-            f"🛡️ انقلاب السوق ({market_regime}) — نُقل وقف الخسارة إلى نقطة التعادل لـ {len(protected)} صفقة رابحة:\n"
-            + "\n".join(s.replace("USDT", "/USDT") for s in protected)
-        )
+        if protected_alert:
+            send_telegram(
+                f"🛡️ انقلاب السوق ({market_regime}) — نُقل وقف الخسارة إلى نقطة التعادل لـ {len(protected_alert)} صفقة رابحة:\n"
+                + "\n".join(s.replace("USDT", "/USDT") for s in protected_alert)
+            )
     if closed_now:
         print(f"🛡️ حماية انقلاب السوق ({market_regime}): أُغلقت {len(closed_now)} صفقة خاسرة ضعيفة (REGIME_EXIT)")
     return still_open, closed_now
@@ -4499,7 +4608,7 @@ def reversal_guard(positions, price_map):
             still_open.append(pos)
             continue
 
-        silent = pos.get("alert_message_id") is None and pos.get("type") == "early"
+        silent = _is_silent(pos)
         current_sl = pos.get("sl") or 0
 
         def _record_action():
@@ -5013,6 +5122,17 @@ def main():
         )
         return 1  # فشل جوهري: حالة GitHub Action حمراء لا نجاح أخضر
     print(f"📋 الصفقات المفتوحة المحمّلة من Gist: {len(open_positions)}")
+    try:
+        shadow_positions = load_shadow_positions(gist_files)
+    except PositionsCorruptedError as e:
+        print(f"❌ ملف الصفقات الظلية تالف بالـGist ({_safe_error(e)}) — إيقاف هذه "
+              f"التشغيلة احترازيًا كي لا يُكتب فوقه بحالة فارغة.")
+        send_admin_alert(
+            f"ملف الصفقات الظلية ({SHADOW_POSITIONS_GIST_FILE}) تالف بالـGist ولا "
+            f"يمكن تحليله — تم إيقاف هذه التشغيلة احترازيًا.\n"
+            f"التفاصيل: {_safe_error(e)}\nيلزم فحص الملف يدويًا بالـGist.")
+        return 1
+    print(f"👥 الصفقات الظلية المفتوحة (رسمية-2/مبكرة-2): {len(shadow_positions)}")
     if open_positions:
         missing = [p["symbol"] for p in open_positions if p["symbol"] not in price_map]
         if missing:
@@ -5041,7 +5161,7 @@ def main():
                   f"للصفقات الحقيقية فقط هذه الدورة: {_safe_error(e)}")
 
     monitor_map = {}
-    positions_for_monitor = open_positions + paper_positions_for_monitor
+    positions_for_monitor = open_positions + shadow_positions + paper_positions_for_monitor
     if positions_for_monitor:
         monitor_map = _monitor_candle_map(positions_for_monitor)
         covered = sum(1 for p in open_positions if monitor_map.get(p.get("symbol")))
@@ -5052,6 +5172,11 @@ def main():
     _begin_deferred_telegram_alerts()
     open_positions, closed_now = check_open_positions(open_positions, price_map, monitor_map)
     print(f"🔒 صفقات متبقية مفتوحة: {len(open_positions)} | أُغلقت الآن: {len(closed_now)}")
+    # الظلية تُدار بنفس محرك الإدارة والوقف والهدف، بصمت كامل (_is_silent)
+    shadow_positions, closed_shadow_now = check_open_positions(
+        shadow_positions, price_map, monitor_map)
+    if closed_shadow_now:
+        print(f"👥 أُغلقت {len(closed_shadow_now)} صفقة ظلية هذه الدورة (بلا تنبيه)")
 
     # نموذج الاختيار التكيفي يُبنى من الصفقات المغلقة الموجودة حاليًا، بدون حذفها أو إعادة ضبطها.
     closed_history = load_closed_full(gist_files)
@@ -5079,12 +5204,18 @@ def main():
     # حماية الصفقات المفتوحة عند انقلاب السوق (تُنفَّذ هنا لأن market_regime يحتاج نتائج المسح لقياس breadth)
     open_positions, closed_by_regime = protect_positions_on_regime_flip(open_positions, market_regime, price_map)
     closed_now.extend(closed_by_regime)
+    shadow_positions, closed_shadow_by_regime = protect_positions_on_regime_flip(
+        shadow_positions, market_regime, price_map)
+    closed_shadow_now.extend(closed_shadow_by_regime)
     # حارس الانعكاس المحلي: فحص كل صفقة مفتوحة ضد انعكاس عملتها هي (وليس السوق العام فقط) —
     # طبقة أمان مستقلة عن Regime: عملة قد تنعكس وحدها بينما BTC ثابت. يُنفَّذ بعد شموع المراقبة
     # كي يستفيد من max_high/min_low المحدّثة، وقبل حفظ الحالة.
     try:
         open_positions, closed_by_reversal, reversal_count = reversal_guard(open_positions, price_map)
         closed_now.extend(closed_by_reversal)
+        shadow_positions, closed_shadow_by_reversal, _shadow_reversal_count = reversal_guard(
+            shadow_positions, price_map)
+        closed_shadow_now.extend(closed_shadow_by_reversal)
         if reversal_count:
             print(f"🚨 حارس الانعكاس المحلي: {reversal_count} صفقة (قفل ربح أو خروج مبكر)")
     except Exception as e:
@@ -5172,6 +5303,12 @@ def main():
     log_adaptive_top(breakout_eligible, "breakout")
     log_adaptive_top(experimental_eligible, "experimental")
 
+    # النسختان الظليتان: نفس أهلية الأصليتين المجمّدتين زائد بوابة واحدة لكل
+    # منهما (رسمية-2: ATR% < 3، مبكرة-2: vol_ratio > 1.0). لا تغيير في
+    # شروط الأصليتين ولا درجتهما ولا خططهما.
+    shadow_official_eligible, shadow_early_eligible = shadow_eligible(
+        strong, early_eligible)
+
     # مجموعات الرموز حسب النوع (بصرف النظر عن سبق التنبيه) — تُستخدم فقط لتوثيق أي
     # أنواع أخرى ظهرت لنفس العملة بنفس دورة الفحص (concurrent_signals)، بلا أي استبعاد
     # فعلي بينها؛ الأنواع الأربعة تبقى مستقلة تمامًا كما هي، هذا توثيق تشخيصي بحت
@@ -5219,21 +5356,31 @@ def main():
     # اختبار المحرك الجديد على الرموز التي سبق إرسالها بالمحرك القديم.
     # _engine_key معرّفة على مستوى الموديول (بجانب build_alerted_keys).
 
-    fresh = [r for r in strong if _engine_key(r["symbol"], "official") not in prev_alerted]
-    fresh_early = [r for r in early_eligible if _engine_key(r["symbol"], "early") not in prev_alerted]
+    # الأصليتان مجمّدتان بقرار 28 ديسمبر 2026: أهليتهما تُحسب وتُسجَّل
+    # أعلامهما كما هي، لكن لا جديد منهما يُفتح أو يُنبَّه أو يدخل المحفظة
+    # الوهمية. الجديد الفعلي هو الظليتان فقط، بمفاتيح ذاكرة منفصلة.
+    fresh = []
+    fresh_early = []
+    fresh_shadow_official = [r for r in shadow_official_eligible
+                             if _engine_key(r["symbol"], "official_v2") not in prev_alerted]
+    fresh_shadow_early = [r for r in shadow_early_eligible
+                          if _engine_key(r["symbol"], "early_v2") not in prev_alerted]
     fresh_breakout = [r for r in breakout_eligible if _engine_key(r["symbol"], "breakout") not in prev_alerted]
     fresh_experimental = [r for r in experimental_eligible if _engine_key(r["symbol"], "experimental") not in prev_alerted]
 
     # لا تنبيه ولا صفقة جديدة لإشارة لها صفقة مفتوحة أصلًا بنفس الرمز والنوع
-    fresh = [r for r in fresh if not _already_open(open_positions, r["symbol"], "official")]
-    fresh_early = [r for r in fresh_early if not _already_open(open_positions, r["symbol"], "early")]
+    fresh_shadow_official = [r for r in fresh_shadow_official
+                             if not _already_open(shadow_positions, r["symbol"], "official_v2")]
+    fresh_shadow_early = [r for r in fresh_shadow_early
+                          if not _already_open(shadow_positions, r["symbol"], "early_v2")]
     fresh_breakout = [r for r in fresh_breakout if not _already_open(open_positions, r["symbol"], "breakout")]
     fresh_experimental = [r for r in fresh_experimental if not _already_open(open_positions, r["symbol"], "experimental")]
 
     # لا تنبيه ولا فتح بخطة دخول شاخ سعرها أثناء المسح
-    fresh, fresh_early, fresh_breakout, fresh_experimental = _filter_fresh_by_current_price(
-        [(fresh, "entry", "sl", "tps"),
-         (fresh_early, "early_entry", "early_sl", "early_tps"),
+    (fresh_shadow_official, fresh_shadow_early,
+     fresh_breakout, fresh_experimental) = _filter_fresh_by_current_price(
+        [(fresh_shadow_official, "entry", "sl", "tps"),
+         (fresh_shadow_early, "early_entry", "early_sl", "early_tps"),
          (fresh_breakout, "breakout_entry", "breakout_sl", "breakout_tps"),
          (fresh_experimental, "experimental_entry", "experimental_sl", "experimental_tps")],
         price_map)
@@ -5246,11 +5393,17 @@ def main():
             _flag_count = flag_log.log_flags(
                 results,
                 {"official": strong, "early": early_eligible,
-                 "breakout": breakout_eligible, "experimental": experimental_eligible},
+                 "breakout": breakout_eligible, "experimental": experimental_eligible,
+                 "official_v2": shadow_official_eligible,
+                 "early_v2": shadow_early_eligible},
                 {"official": fresh, "early": fresh_early,
-                 "breakout": fresh_breakout, "experimental": fresh_experimental},
+                 "breakout": fresh_breakout, "experimental": fresh_experimental,
+                 "official_v2": fresh_shadow_official,
+                 "early_v2": fresh_shadow_early},
                 {"market_regime": market_regime, "prev_alerted": prev_alerted,
-                 "open_positions": open_positions, "strong_symbols": strong_symbols,
+                 "frozen_types": FROZEN_TYPES,
+                 "open_positions": open_positions + shadow_positions,
+                 "strong_symbols": strong_symbols,
                  "adaptive_pass": adaptive_pass, "regime_allows": regime_allows,
                  "meets_min_profit": meets_min_profit, "engine_key": _engine_key,
                  "official_use_adaptive": OFFICIAL_USE_ADAPTIVE,
@@ -5291,8 +5444,9 @@ def main():
     except Exception as e:
         print("تعذّر جلب BTC Dominance:", _safe_error(e))
 
-    print(f"إشارات قوية حاليًا: {len(strong)} | جديدة (لم تُرسل قبل): {len(fresh)} | "
-          f"إشارات مبكرة جديدة: {len(fresh_early)} | إشارات انفجار جديدة: {len(fresh_breakout)} | "
+    print(f"إشارات قوية حاليًا: {len(strong)} (رسمية/مبكرة مجمّدتان: لا فتح ولا تنبيه) | "
+          f"ظلية جديدة رسمية-2: {len(fresh_shadow_official)} | مبكرة-2: {len(fresh_shadow_early)} | "
+          f"إشارات انفجار جديدة: {len(fresh_breakout)} | "
           f"إشارات تجريبية جديدة: {len(fresh_experimental)}")
     print(f"🧪 قمع التجريبية (عملات اجتازت كل مرحلة): {funnel_summary()}")
     print(f"🧪 OI/Funding: {_DERIV_STATS} | إخفاقات المزوّدين المتتالية: {_DERIV_FAILS}")
@@ -5330,6 +5484,9 @@ def main():
     _positions_before = len(open_positions)
     open_new_experimental_positions(open_positions, fresh_experimental, market_regime)
     _created_experimental = open_positions[_positions_before:]
+    # فتح الظليتين في قائمتهما المنفصلة، بلا نص تنبيه ولا معرف رسالة
+    open_new_positions(shadow_positions, fresh_shadow_official, market_regime, shadow=True)
+    open_new_early_positions(shadow_positions, fresh_shadow_early, market_regime, shadow=True)
 
     # ربط كل إشارة بالصفقة التي فُتحت لها (إن فُتحت) لتسجيل معرف رسالتها فيها
     # بعد الإرسال المؤجل. إشارة بلا خطة دخول تُرسل كما كانت دون صفقة متابعة.
@@ -5373,8 +5530,11 @@ def main():
     # + الصفقات المفتوحة + أرشيف الصفقات المغلقة حديثًا + إحصائيات أداء محسوبة.
     # تنبيهات تغيير الحالة لا تُرسل إلا بعد نجاح هذا الحفظ.
     alerted_keys = build_alerted_keys(
-        strong, early_eligible, breakout_eligible, experimental_eligible)
-    save_all_state(alerted_keys, btc_dominance, open_positions, closed_now, gist_files)
+        strong, early_eligible, breakout_eligible, experimental_eligible,
+        shadow_official_eligible, shadow_early_eligible)
+    save_all_state(alerted_keys, btc_dominance, open_positions, closed_now, gist_files,
+                   shadow_positions=shadow_positions,
+                   shadow_closed_delta=closed_shadow_now)
 
     if _LAST_SAVE_SUCCEEDED:
         _flush_deferred_telegram_alerts()
@@ -5383,7 +5543,9 @@ def main():
             # جديدة حتى لا يتكرر السجل. فشله لا يكرر التنبيه (الصفقة وذاكرة
             # التنبيه محفوظتان أصلًا) وإنما قد يمنع شطب الرسالة الأصلية لاحقًا.
             save_all_state(alerted_keys, btc_dominance, open_positions, [], gist_files,
-                           _message_ids_only=True)
+                           _message_ids_only=True,
+                           shadow_positions=shadow_positions,
+                           shadow_closed_delta=[])
     elif not GIST_TOKEN or not GIST_ID:
         # لا حالة محفوظة أصلًا بهذا الإعداد: نرسل كما كان السلوك، مع التحذير
         # الصريح أن التكرار في الدورة التالية ممكن لعدم وجود ذاكرة محفوظة.

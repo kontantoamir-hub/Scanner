@@ -43,7 +43,7 @@ MAX_RECORDS = 5000
 OFFICIAL_NEAR_SCORE = 0.5
 OFFICIAL_MIN_SCORE = 1.5
 MIN_ATR_PCT = 0.08
-TYPES = ("official", "early", "breakout", "experimental")
+TYPES = ("official", "early", "breakout", "experimental", "official_v2", "early_v2")
 
 
 # ------------------------------------------------------------------ تنقية
@@ -95,12 +95,14 @@ def _gate_reasons(r, signal_type, ctx):
     تنحرف الأسباب عن القرار الفعلي عند تغيّر تلك الدوال."""
     reasons = []
     strong_symbols = ctx.get("strong_symbols") or set()
-    if signal_type != "official" and r.get("symbol") in strong_symbols:
+    # النسختان الظليتان بنفس بوابات أصليهما زائد بوابة واحدة لكل منهما
+    base_type = {"official_v2": "official", "early_v2": "early"}.get(signal_type, signal_type)
+    if base_type != "official" and r.get("symbol") in strong_symbols:
         reasons.append("strong_already")
     if (_num(r.get("atr_pct")) or 0) < MIN_ATR_PCT:
         reasons.append("atr_low")
 
-    if signal_type == "official":
+    if base_type == "official":
         if (_num(r.get("score")) or 0) < OFFICIAL_MIN_SCORE:
             reasons.append("score_low")
         if not r.get("vol_confirm"):
@@ -121,7 +123,7 @@ def _gate_reasons(r, signal_type, ctx):
         if ctx.get("official_use_regime") and not ctx["regime_allows"](
                 r, "official", ctx.get("market_regime")):
             reasons.append("regime")
-    elif signal_type == "early":
+    elif base_type == "early":
         if (_num(r.get("early_gate_score", r.get("score"))) or 0) >= OFFICIAL_MIN_SCORE:
             reasons.append("gate_score_high")
         if not (r.get("squeeze_trend_filtered") or r.get("accumulation")):
@@ -149,6 +151,14 @@ def _gate_reasons(r, signal_type, ctx):
             reasons.append("adaptive")
         if not ctx["regime_allows"](r, signal_type, ctx.get("market_regime")):
             reasons.append("regime")
+    if signal_type == "official_v2":
+        atr = _num(r.get("atr_pct"))
+        if atr is None or atr >= 3.0:
+            reasons.append("atr_cap_3")
+    elif signal_type == "early_v2":
+        ratio = _num(r.get("vol_ratio"))
+        if ratio is None or ratio <= 1.0:
+            reasons.append("vol_ratio_low")
     # إزالة تكرار مع حفظ الترتيب
     return list(dict.fromkeys(reasons))
 
@@ -189,9 +199,9 @@ def _indicators(r):
 
 
 def _is_near(r, signal_type):
-    if signal_type == "official":
+    if signal_type in ("official", "official_v2"):
         return (_num(r.get("score")) or 0) >= OFFICIAL_NEAR_SCORE
-    if signal_type == "early":
+    if signal_type in ("early", "early_v2"):
         return bool(r.get("squeeze_trend_filtered") or r.get("accumulation"))
     if signal_type == "breakout":
         return bool(r.get("breakout"))
@@ -219,6 +229,11 @@ def build_records(results, eligible, fresh, ctx, now=None):
                 continue
             if accepted:
                 reasons = []
+            elif signal_type in (ctx.get("frozen_types") or ()) \
+                    and id(r) in eligible_ids[signal_type]:
+                # مؤهلة لكن نوعها مجمّد بقرار 28 ديسمبر 2026: تُسجَّل
+                # بمؤشراتها ولا تُفتح ولا يُنبَّه عنها
+                reasons = ["frozen"]
             elif id(r) in eligible_ids[signal_type]:
                 if ctx["engine_key"](r["symbol"], signal_type) in prev_alerted:
                     reasons = ["already_alerted"]
@@ -232,7 +247,8 @@ def build_records(results, eligible, fresh, ctx, now=None):
                     # اجتاز البوابات في حسابنا ولم يدخل الأهلية: سبب غير مرئي
                     # لنا (تغيّر شرط في الماسح) — يُوسم صراحة بدل ادعاء قبول.
                     reasons = ["unknown_gate"]
-            rr_key = "rr" if signal_type == "official" else f"{signal_type}_rr"
+            rr_key = {"official": "rr", "official_v2": "rr",
+                      "early_v2": "early_rr"}.get(signal_type, f"{signal_type}_rr")
             records.append({
                 "ts": ts,
                 "symbol": r["symbol"],
