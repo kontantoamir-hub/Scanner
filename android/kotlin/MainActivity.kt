@@ -12,6 +12,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -104,13 +105,18 @@ const val OPEN_FILE = "open_positions.json"
 const val CHAIN_FILE = "archive_gists_chain.json"
 const val ARCHIVE_PREFIX = "closed_trades_archive_"
 const val REPORTS_FILE = "app_reports.json"
+const val SHADOW_OPEN_FILE = "shadow_positions.json"      // صفقات رسمية-2/مبكرة-2 الظلية المفتوحة
+const val SHADOW_CLOSED_FILE = "shadow_closed_trades.json"  // مغلقات النسختين الظليتين
 
 // ---------------- التحديث التلقائي ----------------
 const val REFRESH_SECONDS = 15                 // الصفقات المفتوحة + الأسعار + التقارير (طلبات شرطية ETag: خفيفة)
 const val ARCHIVE_REFRESH_MS = 5 * 60 * 1000L  // إعادة فحص الأرشيف الكامل
 const val PULL_INDICATOR_MS = 2000L            // مدة بقاء دائرة السحب للتحديث
 
-val TYPE_ORDER = listOf("official", "early", "breakout", "experimental")
+val TYPE_ORDER = listOf("official", "early", "breakout", "experimental", "official_v2", "early_v2")
+
+// النوعان المجمّدان بقرار 28 ديسمبر 2026: لا صفقات جديدة ولا تنبيهات
+fun typeFrozen(k: String): Boolean = k == "official" || k == "early"
 
 // ---------------- اللغة (ar / fr / en) ----------------
 object Lang {
@@ -143,6 +149,8 @@ fun typeLabel(k: String): String = when (k) {
     "early" -> t("مبكرة", "Précoce", "Early")
     "breakout" -> t("انفجار", "Explosion", "Breakout")
     "experimental" -> t("تجريبية", "Expérimentale", "Experimental")
+    "official_v2" -> t("رسمية-2", "Officielle-2", "Official-2")
+    "early_v2" -> t("مبكرة-2", "Précoce-2", "Early-2")
     else -> k
 }
 
@@ -242,6 +250,8 @@ data class Reports(
 
 data class Snapshot(
     val open: List<OpenPos>,
+    val shadowOpen: List<OpenPos>,
+    val shadowClosed: List<Trade>,
     val prices: Map<String, Double>,
     val trades: List<Trade>,
     val activeCount: Int,
@@ -529,6 +539,10 @@ object Repo {
         fun txt(name: String): String = main.optJSONObject(name)?.let { content(it) } ?: ""
 
         val open = parseOpen(txt(OPEN_FILE))
+        // القياس الظلي (رسمية-2/مبكرة-2): ملفان منفصلان؛ غيابهما يعني لا صفقات ظلية بعد،
+        // وفساد أحدهما لا يعطّل بقية الشاشات — يبقى فارغًا فقط.
+        val shadowOpen = try { parseOpen(txt(SHADOW_OPEN_FILE)) } catch (e: Exception) { emptyList() }
+        val shadowClosed = try { parseTradesMemo("shadow", txt(SHADOW_CLOSED_FILE)) } catch (e: Exception) { emptyList() }
         val active = parseTradesMemo("active", txt(ACTIVE_FILE))
 
         val chainRaw = txt(CHAIN_FILE)
@@ -568,7 +582,7 @@ object Repo {
         }
 
         // الأسعار الحالية اختيارية — لو فشلت نعرض آخر أسعار ناجحة
-        val syms = open.map { it.symbol }.distinct()
+        val syms = (open + shadowOpen).map { it.symbol }.distinct()
         if (syms.isNotEmpty()) {
             try {
                 val q = URLEncoder.encode(JSONArray(syms).toString(), "UTF-8")
@@ -591,8 +605,8 @@ object Repo {
         val prices = lastPrices.filterKeys { it in syms }
 
         return Snapshot(
-            open, prices, all, active.size, archiveTrades.size, archiveFileCount, archiveGistCount,
-            repParsed, repError, now
+            open, shadowOpen, shadowClosed, prices, all, active.size, archiveTrades.size,
+            archiveFileCount, archiveGistCount, repParsed, repError, now
         )
     }
 }
@@ -1348,16 +1362,19 @@ fun TypeSeg(label: String, count: Int, on: Boolean, modifier: Modifier = Modifie
 
 @Composable
 fun TradesScreen(snap: Snapshot) {
-    var sel by remember { mutableIntStateOf(0) }   // 0..3 = رسمية، مبكرة، انفجار، تجريبية
+    var sel by remember { mutableIntStateOf(0) }   // 0..5 = رسمية، مبكرة، انفجار، تجريبية، رسمية-2، مبكرة-2
     val kind = TYPE_ORDER[sel.coerceIn(0, TYPE_ORDER.size - 1)]
-    val shown = snap.open.filter { it.type == kind }
+    val shown = (snap.open + snap.shadowOpen).filter { it.type == kind }
+    val segScroll = rememberScrollState()
     Column(Modifier.fillMaxSize()) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
+            Modifier.fillMaxWidth().horizontalScroll(segScroll)
+                .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             TYPE_ORDER.forEachIndexed { i, k ->
-                TypeSeg(typeLabel(k), snap.open.count { it.type == k }, i == sel, Modifier.weight(1f)) { sel = i }
+                val cnt = (snap.open + snap.shadowOpen).count { it.type == k }
+                TypeSeg(typeLabel(k), cnt, i == sel, Modifier.width(78.dp)) { sel = i }
             }
         }
         LazyColumn(
@@ -1379,6 +1396,30 @@ fun TradesScreen(snap: Snapshot) {
                         )
                     )
                     Text("${shown.size}", color = Pal.Amber, fontSize = 13.sp, style = NumStyle)
+                }
+            }
+            if (typeFrozen(kind)) {
+                item {
+                    Text(
+                        t(
+                            "نوع مجمّد (قرار 28 ديسمبر): لا صفقات جديدة — ما يظهر هنا هو ما بقي مفتوحًا فقط.",
+                            "Type gelé (décision 28 déc.) : aucun nouveau trade — seuls les positions encore ouvertes apparaissent.",
+                            "Frozen type (28 Dec decision): no new trades — only positions still open show here."
+                        ),
+                        color = Pal.Amber, fontSize = 12.sp
+                    )
+                }
+            }
+            if (kind == "official_v2" || kind == "early_v2") {
+                item {
+                    Text(
+                        t(
+                            "قياس ظلي: بلا تنبيه ولا محفظة وهمية، بعدّاد من الصفر.",
+                            "Mesure fantôme : sans alerte ni portefeuille fictif, compteur à zéro.",
+                            "Shadow measurement: no alerts, no paper wallet, counter from zero."
+                        ),
+                        color = Pal.Muted, fontSize = 12.sp
+                    )
                 }
             }
             if (shown.isEmpty()) {
@@ -1512,9 +1553,47 @@ fun PerfScreen(snap: Snapshot) {
         items(types) { ty ->
             val s = summarize(byType[ty] ?: emptyList())
             Panel {
-                Text(typeLabel(ty), fontWeight = FontWeight.Medium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(typeLabel(ty), fontWeight = FontWeight.Medium)
+                    if (typeFrozen(ty)) {
+                        Spacer(Modifier.width(8.dp))
+                        Badge(t("مجمّد", "gelé", "frozen"), Pal.Amber)
+                    }
+                }
                 Spacer(Modifier.height(4.dp))
                 SummaryLines(s)
+            }
+        }
+        item {
+            Panel {
+                Heading(t("القياس الظلي — رسمية-2 ومبكرة-2", "Mesure fantôme — Officielle-2 et Précoce-2", "Shadow measurement — Official-2 and Early-2"))
+                Spacer(Modifier.height(6.dp))
+                if (snap.shadowClosed.isEmpty()) {
+                    Text(
+                        t(
+                            "لا صفقات ظلية مغلقة بعد.",
+                            "Aucun trade fantôme clôturé pour l'instant.",
+                            "No closed shadow trades yet."
+                        ),
+                        color = Pal.Muted, fontSize = 13.sp
+                    )
+                } else {
+                    listOf("official_v2", "early_v2").forEachIndexed { idx, ty ->
+                        if (idx > 0) Spacer(Modifier.height(10.dp))
+                        Text(typeLabel(ty), fontWeight = FontWeight.Medium)
+                        Spacer(Modifier.height(4.dp))
+                        SummaryLines(summarize(snap.shadowClosed.filter { it.type == ty }))
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    t(
+                        "بلا تنبيه ولا محفظة وهمية — تُحفظ في ملفين منفصلين عن الأصلية.",
+                        "Sans alerte ni portefeuille fictif — fichiers séparés des originaux.",
+                        "No alerts, no paper wallet — stored in files separate from the originals."
+                    ),
+                    color = Pal.Muted, fontSize = 11.sp
+                )
             }
         }
         item {
@@ -1543,6 +1622,8 @@ fun PerfScreen(snap: Snapshot) {
                 Heading(t("البيانات المحمّلة", "Données chargées", "Loaded data"))
                 Spacer(Modifier.height(4.dp))
                 Line(t("إجمالي الصفقات المغلقة", "Total des trades clôturés", "Total closed trades"), "${snap.trades.size}")
+                Line(t("ظلية مفتوحة", "Fantômes ouvertes", "Shadow open"), "${snap.shadowOpen.size}")
+                Line(t("ظلية مغلقة", "Fantômes clôturées", "Shadow closed"), "${snap.shadowClosed.size}")
                 Line(t("journal نشط", "journal actif", "active journal"), "${snap.activeCount}")
                 Line(
                     t("أرشيف", "Archive", "Archive"),
